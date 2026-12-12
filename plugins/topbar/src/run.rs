@@ -1,7 +1,7 @@
 //! topbar: run (split out of main.rs; shares its items through `super::*`).
 use super::*;
 
-static TILE_KEY_DOWN: AtomicBool = AtomicBool::new(false);
+static LAST_HK_VK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static WIN_DOWN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // LWin 1, RWin 2, from every event the hook sees
 
 /// The Win keys Windows still holds down although their release already went by.
@@ -71,36 +71,75 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             }
         }
         if k.flags & LLKHF_INJECTED == 0 {
-            // Win+Shift+S is our own region clipper (also under Explorer); without explorer nobody opens the screen
-            // capture either: PrtSc (when Windows is set to snip with it; otherwise it copies the screen by itself) does it here
+            // While rust-settings is recording a new key combo, yield cleanly so its recorder hook gets the exact keys
+            if HK_PAUSED.load(Relaxed) {
+                return CallNextHookEx(null_mut(), n, w, l);
+            }
             let held = |vk: u16| GetAsyncKeyState(vk as i32) < 0;
-            // Ctrl+Alt+T runs the same tiling action as the bar settings window, once per key press.
-            if k.vkCode == b'T' as u32 {
-                if !down0 {
-                    if TILE_KEY_DOWN.swap(false, Relaxed) { return 1; }
-                } else if held(VK_CONTROL) && held(VK_MENU) && !held(VK_SHIFT) && !held(VK_LWIN) && !held(VK_RWIN) {
-                    if !TILE_KEY_DOWN.swap(true, Relaxed) {
-                        PostMessageW(BAR.load(Relaxed) as HWND, TILE_WINDOWS, 0, 0);
+            let vk16 = k.vkCode as u16;
+            let mods: u8 = (held(VK_CONTROL) as u8)
+                | ((held(VK_MENU) as u8) << 1)
+                | ((held(VK_SHIFT) as u8) << 2)
+                | (((held(VK_LWIN) || held(VK_RWIN)) as u8) << 3);
+
+            if !down0 && LAST_HK_VK.load(Relaxed) == k.vkCode {
+                LAST_HK_VK.store(0, Relaxed);
+                return 1;
+            }
+
+            // Configurable Windows & custom shortcuts (28 actions, including Shift+Alt+S quick screenshot!)
+            if down0 {
+                if let Some(act) = hotkeys::find_match(mods, vk16) {
+                    use hotkeys::HkAction;
+                    // For EmojiPanel (Win+.) when Explorer is running and it's bound to default Win+., let Windows show its native emoji picker
+                    if act == HkAction::EmojiPanel && EXPLORER_UP.load(Relaxed) && mods == hotkeys::MOD_WIN && vk16 == 0xBE {
+                        WIN_ALONE.store(false, Relaxed);
+                        return CallNextHookEx(null_mut(), n, w, l);
+                    }
+                    // For PrintScreen when Explorer is running and bound to plain PrtSc, let PrtScRegion option decide
+                    if act == HkAction::PrintScreen && EXPLORER_UP.load(Relaxed) && mods == 0 && vk16 == VK_SNAPSHOT && opt(Opt::PrtScRegion) == 0 {
+                        return CallNextHookEx(null_mut(), n, w, l);
+                    }
+                    let launcher = if act == HkAction::Search {
+                        let h = FindWindowW(wide("rs_launcher").as_ptr(), null());
+                        (!h.is_null()).then_some(h)
+                    } else {
+                        None
+                    };
+                    let suppress_win = mods & hotkeys::MOD_WIN != 0;
+                    if LAST_HK_VK.swap(k.vkCode, Relaxed) != k.vkCode {
+                        if suppress_win {
+                            WIN_ALONE.store(false, Relaxed);
+                            keybd_event(0xE8, 0, 0, 0);
+                            keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                        }
+                        let bar = BAR.load(Relaxed) as HWND;
+                        match act {
+                            HkAction::RunDialog => run_box(),
+                            HkAction::Search => {
+                                if let Some(h) = launcher {
+                                    let mut pid = 0;
+                                    GetWindowThreadProcessId(h, &mut pid);
+                                    AllowSetForegroundWindow(pid);
+                                    PostMessageW(h, WM_HOTKEY, 1, 0);
+                                } else {
+                                    PostMessageW(bar, HK_CMD, act as usize, 0);
+                                }
+                            }
+                            HkAction::Snip | HkAction::SnipAlt => { PostMessageW(bar, SNIP, 0, 0); }
+                            HkAction::PrintScreen => { PostMessageW(bar, SNIP, 1, 0); }
+                            HkAction::Clipboard => { PostMessageW(bar, WIN_V, 0, 0); }
+                            HkAction::PowerMenu => { PostMessageW(bar, WIN_X, 0, 0); }
+                            HkAction::TileWindows => { PostMessageW(bar, TILE_WINDOWS, 0, 0); }
+                            _ => { PostMessageW(bar, HK_CMD, act as usize, 0); }
+                        }
                     }
                     return 1;
                 }
             }
-            let snip_key = !EXPLORER_UP.load(Relaxed) && k.vkCode == VK_SNAPSHOT as u32;
-            let win_shift_s = k.vkCode == b'S' as u32 && down0 && (held(VK_LWIN) || held(VK_RWIN)) && held(VK_SHIFT);
-            if snip_key || win_shift_s {
-                if down0 {
-                    WIN_ALONE.store(false, Relaxed);
-                    if win_shift_s {
-                        // a key between Win down and up, so Windows does not open its Start menu on the release
-                        keybd_event(0xE8, 0, 0, 0);
-                        keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
-                    }
-                    PostMessageW(BAR.load(Relaxed) as HWND, SNIP, snip_key as usize, 0); // wp 1: PrtSc, 0: Win+Shift+S
-                }
-                return 1;
-            }
+
             // Win+1..9: the n-th app button of the bar (Windows 11 taskbar behaviour)
-            if (0x31..=0x39).contains(&k.vkCode) && (held(VK_LWIN) || held(VK_RWIN)) && !held(VK_CONTROL) && !held(VK_MENU) && !held(VK_SHIFT) {
+            if hotkeys::enabled(hotkeys::HkAction::TaskbarNums) && (0x31..=0x39).contains(&k.vkCode) && (held(VK_LWIN) || held(VK_RWIN)) && !held(VK_CONTROL) && !held(VK_MENU) && !held(VK_SHIFT) {
                 if down0 {
                     WIN_ALONE.store(false, Relaxed);
                     keybd_event(0xE8, 0, 0, 0); // a key between Win down and up: no Start menu on release
@@ -112,7 +151,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             // Win+Space / Win+Shift+Space: without explorer nobody switches the keyboard layout (Alt+Shift still works, the
             // system handles that one itself). Our own Start in front: the system switcher's request never reaches the elevated
             // bar (UIPI drops it), so it is done here too (#105).
-            if (!EXPLORER_UP.load(Relaxed) || own_foreground()) && k.vkCode == VK_SPACE as u32 && (held(VK_LWIN) || held(VK_RWIN)) && !held(VK_CONTROL) && !held(VK_MENU) {
+            if hotkeys::enabled(hotkeys::HkAction::InputLang) && (!EXPLORER_UP.load(Relaxed) || own_foreground()) && k.vkCode == VK_SPACE as u32 && (held(VK_LWIN) || held(VK_RWIN)) && !held(VK_CONTROL) && !held(VK_MENU) {
                 if down0 {
                     WIN_ALONE.store(false, Relaxed);
                     keybd_event(0xE8, 0, 0, 0); // a key between Win down and up: no Start menu on release
@@ -121,57 +160,10 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 }
                 return 1;
             }
-            // Win+R: always our Run box, also while Explorer runs (lent to Settings, or not replaced): its own box is the plain one
-            if k.vkCode == b'R' as u32 && (held(VK_LWIN) || held(VK_RWIN)) && !held(VK_CONTROL) && !held(VK_MENU) && !held(VK_SHIFT) {
-                if down0 {
-                    WIN_ALONE.store(false, Relaxed);
-                    keybd_event(0xE8, 0, 0, 0); // a key between Win down and up: no Start menu on release
-                    keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
-                    run_box();
-                }
-                return 1;
-            }
-            // Win+S: our search card when it runs (rust-search switches Windows' own search off, so Win+S opened nothing)
-            if k.vkCode == b'S' as u32 && (held(VK_LWIN) || held(VK_RWIN)) && !held(VK_CONTROL) && !held(VK_MENU) && !held(VK_SHIFT) {
-                let h = FindWindowW(wide("rs_launcher").as_ptr(), null());
-                if !h.is_null() {
-                    if down0 {
-                        WIN_ALONE.store(false, Relaxed);
-                        keybd_event(0xE8, 0, 0, 0); // a key between Win down and up: no Start menu on release
-                        keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
-                        let mut pid = 0;
-                        GetWindowThreadProcessId(h, &mut pid);
-                        AllowSetForegroundWindow(pid);
-                        PostMessageW(h, WM_HOTKEY, 1, 0); // id 1: search mode, like its Alt+Space
-                    }
-                    return 1;
-                }
-            }
-            // Win+V: clipboard history is Explorer's; without it, ours (#171)
-            if !EXPLORER_UP.load(Relaxed) && k.vkCode == b'V' as u32 && (held(VK_LWIN) || held(VK_RWIN)) && !held(VK_CONTROL) && !held(VK_MENU) && !held(VK_SHIFT) {
-                if down0 {
-                    WIN_ALONE.store(false, Relaxed);
-                    keybd_event(0xE8, 0, 0, 0); // a key between Win down and up: no Start menu on release
-                    keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
-                    PostMessageW(BAR.load(Relaxed) as HWND, WIN_V, 0, 0);
-                }
-                return 1;
-            }
-            // Win+X: our power-user menu (the one Start's right click opens); Explorer's needs its own taskbar, which is hidden
-            if k.vkCode == b'X' as u32 && (held(VK_LWIN) || held(VK_RWIN)) && !held(VK_CONTROL) && !held(VK_MENU) && !held(VK_SHIFT) {
-                if down0 {
-                    WIN_ALONE.store(false, Relaxed);
-                    keybd_event(0xE8, 0, 0, 0); // a key between Win down and up: no Start menu on release
-                    keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
-                    PostMessageW(BAR.load(Relaxed) as HWND, WIN_X, 0, 0);
-                }
-                return 1;
-            }
             let down = w == WM_KEYDOWN as usize || w == WM_SYSKEYDOWN as usize;
             let bar = BAR.load(Relaxed) as HWND;
-            // Alt+Tab: our own switcher. Without explorer Windows only flips to the next window blindly, and a fullscreen
-            // game often takes the focus straight back.
-            if k.vkCode == VK_TAB as u32 && k.flags & LLKHF_ALTDOWN != 0 && GetAsyncKeyState(VK_CONTROL as i32) >= 0 {
+            // Alt+Tab: our own switcher (can be switched off in Bar Settings -> Shortcuts).
+            if hotkeys::enabled(hotkeys::HkAction::AltTab) && k.vkCode == VK_TAB as u32 && k.flags & LLKHF_ALTDOWN != 0 && GetAsyncKeyState(VK_CONTROL as i32) >= 0 {
                 if down {
                     SWITCHING.store(true, Relaxed);
                     PostMessageW(bar, ALT_TAB, (GetAsyncKeyState(VK_SHIFT as i32) < 0) as usize, 0);
@@ -211,16 +203,18 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 if down {
                     WIN_ALONE.store(true, Relaxed);
                 } else if WIN_ALONE.swap(false, Relaxed) {
-                    // A lone Win *release* is what opens Windows' own Start. An E8 sent from here used to be queued behind
-                    // the release already being dispatched, so the shell sometimes saw no other key in time and opened its
-                    // Start on top of ours. Swallow the real release and hand the shell an E8 and then a synthetic Win-up:
-                    // it sees a key between down and up (so no Start), and the synthetic up still clears the Win key for
-                    // everything else (our own hook skips it: injected). A Win+key chord never reaches here: the key down
-                    // clears WIN_ALONE before the release.
-                    let sent = win_release(k.vkCode as u16);
-                    PostMessageW(BAR.load(Relaxed) as HWND, WIN_START, 0, 0);
-                    if sent {
-                        return 1; // not sent (UIPI, secure desktop): the real release must get through
+                    if hotkeys::enabled(hotkeys::HkAction::StartMenu) {
+                        let sent = win_release(k.vkCode as u16);
+                        PostMessageW(BAR.load(Relaxed) as HWND, WIN_START, 0, 0);
+                        if sent {
+                            return 1; // not sent (UIPI, secure desktop): the real release must get through
+                        }
+                    } else {
+                        // StartMenu shortcut disabled (e.g. gaming mode): swallow lone Win so Windows Start doesn't interrupt either
+                        let sent = win_release(k.vkCode as u16);
+                        if sent {
+                            return 1;
+                        }
                     }
                 }
             } else if down {

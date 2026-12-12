@@ -70,6 +70,10 @@ enum Row {
     Wifi(wifi::Net, String),
     /// A right-click menu extension: its switch blocks or unblocks the CLSID.
     Menu(menu::Entry),
+    /// A drive with a visual storage capacity bar: (letter, free_bytes, total_bytes).
+    Drive(char, u64, u64),
+    /// A configurable Windows / custom keyboard shortcut: keycap pill (click to rebind) + on/off switch.
+    Hotkey(winrust_common::hotkeys::HkAction),
 }
 
 #[derive(Clone, Copy)]
@@ -101,6 +105,9 @@ enum Op {
     HotName, // asks for the hotspot's network name
     HotPass, // asks for the hotspot's password
     UiLang, // the language of every WinRust program
+    WinRustMode, // light/dark mode for all WinRust apps
+    WinRustStyle, // WinRust UI style
+    WinRustFontPct, // WinRust UI font scale
 }
 
 /// The languages the drop-down offers, in the order it shows them.
@@ -124,6 +131,9 @@ enum Cmd {
     Check,
     Install,
     Wallpaper,
+    CopySpecs,
+    ResetHotkeys,
+    Jump(usize),
 }
 
 const CONFIRM_SECS: u32 = 15;
@@ -156,6 +166,12 @@ struct App {
     layout: Vec<display::Mon>, // the displays as the picture shows them
     armed: Option<String>,  // the row (by label) whose destructive action waits for a second click
     apps: Option<Vec<ext::App>>, // the installed programs, read when the page opens
+    side_hover: Option<usize>, // hovered sidebar page item
+    query: String,          // sidebar search / filter text
+    search_focus: bool,     // keyboard focus is in sidebar search pill
+    caret_on: bool,         // blinking text caret visibility
+    search_hover: bool,     // pointer is inside sidebar search box (show I-beam)
+    recording_hk: Option<winrust_common::hotkeys::HkAction>, // shortcut currently waiting for a new key combo
 }
 
 /// A display being dragged in the arrangement picture (desktop pixels).
@@ -217,7 +233,7 @@ fn gb(bytes: u64) -> String {
 }
 
 /// Words that select each page, in the order of `pages()`.
-const PAGE_KEYS: [&[&str]; 10] = [&["display"], &["sound"], &["power", "battery", "storage"], &["network", "wifi", "ethernet"], &["bluetooth", "airplane"], &["apps"], &["update"], &["personal", "color", "theme"], &["contextmenu", "rightclick"], &["about"]];
+const PAGE_KEYS: [&[&str]; 11] = [&["display"], &["sound"], &["power", "battery", "storage"], &["network", "wifi", "ethernet"], &["bluetooth", "airplane"], &["apps"], &["update"], &["personal", "color", "theme"], &["contextmenu", "rightclick"], &["shortcut", "hotkey", "keyboard"], &["about"]];
 
 /// The page a name or an ms-settings: address points at; the first page when nothing matches.
 fn page_for(arg: &str) -> usize {
@@ -285,14 +301,63 @@ fn orient_names() -> [&'static str; 4] {
 
 /// Rows whose value is picked from a list (the others act on a click). Screen modes need a second screen.
 fn listed(op: Op) -> bool {
-    matches!(op, Op::Res | Op::Hz | Op::Orient | Op::Scale | Op::Monitor | Op::Plan | Op::Screen | Op::Sleep | Op::OutDev | Op::InDev | Op::Night | Op::UiLang)
+    matches!(op, Op::Res | Op::Hz | Op::Orient | Op::Scale | Op::Monitor | Op::Plan | Op::Screen | Op::Sleep | Op::OutDev | Op::InDev | Op::Night | Op::UiLang | Op::WinRustMode | Op::WinRustStyle | Op::WinRustFontPct)
         || (matches!(op, Op::Topology) && display::connected() > 1)
 }
+
+fn wr_mode_name(m: winrust_common::style::Mode) -> &'static str {
+    use winrust_common::style::Mode::*;
+    match m {
+        Theme => t!("Как в теме", "Follow theme", ja: "テーマのまま", pt: "Seguir tema", zh: "跟随主题"),
+        Light => t!("Светлая", "Light", ja: "ライト", pt: "Clara", zh: "柔和浅色"),
+        Dark => t!("Тёмная", "Dark", ja: "ダーク", pt: "Escura", zh: "柔和深色"),
+        System => t!("Как в системе", "Follow Windows", ja: "Windows に合わせる", pt: "Seguir o Windows", zh: "跟随系统"),
+        Sun => t!("По солнцу", "Sunrise to sunset", ja: "日の出〜日没", pt: "Nascer ao pôr do sol", zh: "日出日落"),
+    }
+}
+
+fn wr_style_name(s: winrust_common::style::Style) -> &'static str {
+    use winrust_common::style::Style::*;
+    match s {
+        Normal => t!("Обычный", "Normal", ja: "通常", pt: "Normal", zh: "柔和默认"),
+        Terminal => t!("Терминал", "Terminal", ja: "ターミナル", pt: "Terminal", zh: "终端"),
+        Dock => t!("Плавающий док", "Floating dock", ja: "フローティング ドック", pt: "Dock flutuante", zh: "悬浮停靠"),
+        Tiling => t!("Тайлинг", "Tiling", ja: "タイル表示", pt: "Lado a lado", zh: "平铺"),
+        Road => t!("Белая дорога", "White road", ja: "白い道", pt: "Estrada branca", zh: "白色道路"),
+        Ruby => t!("Рубин", "Ruby", ja: "ルビー", pt: "Rubi", zh: "红宝石"),
+        Win98 => "Windows 98",
+        Win7 => "Windows 7",
+    }
+}
+
+fn wr_mode_text() -> String {
+    wr_mode_name(winrust_common::style::mode()).to_string()
+}
+
+fn wr_style_text() -> String {
+    wr_style_name(winrust_common::style::style()).to_string()
+}
+
+fn wr_font_pct_text() -> String {
+    format!("{}%", winrust_common::style::font_pct())
+}
+
+const FONT_PCTS: [u8; 5] = [85, 100, 110, 125, 140];
+const WR_MODES: [winrust_common::style::Mode; 5] = [
+    winrust_common::style::Mode::Theme,
+    winrust_common::style::Mode::Light,
+    winrust_common::style::Mode::Dark,
+    winrust_common::style::Mode::System,
+    winrust_common::style::Mode::Sun,
+];
 
 /// The values a list offers and the index of the current one. None when there is nothing to choose.
 fn choices(op: Op) -> Option<(Vec<String>, Option<usize>)> {
     let list = match op {
         Op::UiLang => (LANGS.iter().map(|l| l.name().to_string()).collect(), LANGS.iter().position(|l| *l == lang!())),
+        Op::WinRustMode => (WR_MODES.iter().map(|&m| wr_mode_name(m).to_string()).collect(), WR_MODES.iter().position(|&m| m == winrust_common::style::mode())),
+        Op::WinRustStyle => (winrust_common::style::ALL.iter().map(|&s| wr_style_name(s).to_string()).collect(), winrust_common::style::ALL.iter().position(|&s| s == winrust_common::style::style())),
+        Op::WinRustFontPct => (FONT_PCTS.iter().map(|v| format!("{v}%")).collect(), FONT_PCTS.iter().position(|&v| v == winrust_common::style::font_pct())),
         Op::Res => {
             let (modes, c) = (display::modes(), display::current()?);
             let r = display::resolutions(&modes);
@@ -377,6 +442,23 @@ unsafe fn choose(hwnd: HWND, op: Op, i: usize) {
                         )
                     }.to_string());
                 }
+            }
+        }
+        (Op::WinRustMode, _) => {
+            if let Some(&m) = WR_MODES.get(i) {
+                winrust_common::style::set_mode(m);
+                unsafe { frame(hwnd) };
+            }
+        }
+        (Op::WinRustStyle, _) => {
+            if let Some(&s) = winrust_common::style::ALL.get(i) {
+                winrust_common::style::set_style(s);
+                unsafe { frame(hwnd) };
+            }
+        }
+        (Op::WinRustFontPct, _) => {
+            if let Some(&pct) = FONT_PCTS.get(i) {
+                winrust_common::style::set_font_pct(pct);
             }
         }
         (Op::Topology, _) => {
@@ -481,6 +563,65 @@ const BT_PAGE: usize = 4;
 const APPS_PAGE: usize = 5;
 const WU_PAGE: usize = 6;
 const MENU_PAGE: usize = 8;
+const HOTKEYS_PAGE: usize = 9;
+
+fn hk_label(a: winrust_common::hotkeys::HkAction) -> &'static str {
+    use winrust_common::hotkeys::HkAction::*;
+    match a {
+        StartMenu => t!("Меню «Пуск» (клавиша Win)", "Start menu (Win key)", ja: "スタート メニュー (Win キー)", pt: "Menu Iniciar (tecla Win)", zh: "开始菜单（单独 Win 键）"),
+        ShowDesktop => t!("Показать рабочий стол", "Show / restore desktop", ja: "デスクトップを表示", pt: "Mostrar área de trabalho", zh: "显示 / 恢复桌面"),
+        FileExplorer => t!("Проводник / файлы", "File Explorer", ja: "エクスプローラー", pt: "Explorador de Arquivos", zh: "文件资源管理器"),
+        Settings => t!("Параметры Windows", "Windows Settings", ja: "Windows の設定", pt: "Configurações do Windows", zh: "系统设置"),
+        QuickPanel => t!("Быстрые настройки (Центр управления)", "Quick settings (Control Center)", ja: "クイック設定", pt: "Configurações rápidas", zh: "快捷控制中心"),
+        NotifCenter => t!("Календарь и уведомления", "Calendar & notifications", ja: "カレンダーと通知", pt: "Calendário e notificações", zh: "日历与通知中心"),
+        RunDialog => t!("Окно «Выполнить»", "Run dialog", ja: "ファイル名を指定して実行", pt: "Executar", zh: "运行对话框"),
+        Search => t!("Глобальный поиск", "Global search", ja: "グローバル検索", pt: "Pesquisa global", zh: "全局搜索"),
+        Clipboard => t!("Журнал буфера обмена", "Clipboard history", ja: "クリップボード履歴", pt: "Histórico da área de transferência", zh: "剪贴板历史"),
+        PowerMenu => t!("Меню опытного пользователя", "Power-user menu", ja: "クイック リンク メニュー", pt: "Menu avançado", zh: "高级用户菜单"),
+        LockScreen => t!("Блокировка экрана", "Lock screen", ja: "画面をロック", pt: "Bloquear tela", zh: "锁定屏幕"),
+        TaskbarNums => t!("Переключение приложений панели", "Switch taskbar apps (1–9)", ja: "タスクバーのアプリ切替 (1–9)", pt: "Alternar apps da barra (1–9)", zh: "切换任务栏应用 (1–9)"),
+        InputLang => t!("Переключение языка ввода", "Switch input language", ja: "入力言語の切替", pt: "Alternar idioma", zh: "切换输入法"),
+        Snip => t!("Снимок области экрана", "Region screenshot", ja: "範囲スクリーンショット", pt: "Captura de região", zh: "区域截图"),
+        SnipAlt => t!("Быстрый снимок области экрана", "Quick region screenshot", ja: "クイック範囲スクリーンショット", pt: "Captura rápida de região", zh: "快捷区域截图"),
+        PrintScreen => t!("Снимок экрана (PrtSc)", "Screenshot (PrtSc)", ja: "スクリーンショット (PrtSc)", pt: "Captura de tela (PrtSc)", zh: "全屏 / 区域截图"),
+        AltTab => t!("Переключатель окон WinRust", "WinRust window switcher", ja: "WinRust ウィンドウ切替", pt: "Alternador de janelas WinRust", zh: "WinRust 窗口切换器"),
+        TaskView => t!("Представление задач", "Task View", ja: "タスク ビュー", pt: "Visão de Tarefas", zh: "任务视图 / 窗口总览"),
+        SnapLeft => t!("Закрепить окно слева", "Snap window left", ja: "ウィンドウを左にスナップ", pt: "Ajustar janela à esquerda", zh: "窗口贴靠左半屏"),
+        SnapRight => t!("Закрепить окно справа", "Snap window right", ja: "ウィンドウを右にスナップ", pt: "Ajustar janela à direita", zh: "窗口贴靠右半屏"),
+        WinMaximize => t!("Развернуть окно", "Maximize window", ja: "ウィンドウを最大化", pt: "Maximizar janela", zh: "窗口最大化"),
+        WinRestore => t!("Восстановить / свернуть окно", "Restore / minimize window", ja: "ウィンドウを復元 / 最小化", pt: "Restaurar / minimizar janela", zh: "窗口还原 / 最小化"),
+        MinimizeAll => t!("Свернуть все окна", "Minimize all windows", ja: "すべてのウィンドウを最小化", pt: "Minimizar todas as janelas", zh: "最小化全部窗口"),
+        TileWindows => t!("Разложить окна плиткой", "Tile open windows", ja: "ウィンドウを並べて表示", pt: "Organizar janelas lado a lado", zh: "平铺打开的窗口"),
+        TaskManager => t!("Диспетчер задач", "Task Manager", ja: "タスク マネージャー", pt: "Gerenciador de Tarefas", zh: "任务管理器"),
+        BarSettings => t!("Настройки панели WinRust", "WinRust bar settings", ja: "WinRust バー設定", pt: "Configurações da barra", zh: "任务栏设置"),
+        ProjectDisplay => t!("Проецирование / режимы экранов", "Project / display modes", ja: "表示 / マルチモニター切替", pt: "Projetar / modos de tela", zh: "投影 / 多显示器模式"),
+        EmojiPanel => t!("Панель эмодзи", "Emoji panel", ja: "絵文字パネル", pt: "Painel de emojis", zh: "表情符号面板"),
+    }
+}
+
+fn hotkeys_rows() -> Vec<Row> {
+    use winrust_common::hotkeys::HkAction::*;
+    let head = |s: &str| Row::Header(s.into());
+    let mut v = vec![head(t!("Система и навигация", "System & navigation", ja: "システムとナビゲーション", pt: "Sistema e navegação", zh: "系统与导航（Windows 核心快捷键）"))];
+    for a in [StartMenu, ShowDesktop, FileExplorer, Settings, QuickPanel, NotifCenter, RunDialog, Search, Clipboard, PowerMenu, LockScreen, TaskbarNums, InputLang] {
+        v.push(Row::Hotkey(a));
+    }
+    v.push(head(t!("Снимки экрана", "Screenshots", ja: "スクリーンショット", pt: "Capturas de tela", zh: "截图与录屏")));
+    for a in [Snip, SnipAlt, PrintScreen] {
+        v.push(Row::Hotkey(a));
+    }
+    v.push(head(t!("Окна и многозадачность", "Windows & multitasking", ja: "ウィンドウとマルチタスク", pt: "Janelas e multitarefa", zh: "窗口管理与多任务")));
+    for a in [AltTab, TaskView, SnapLeft, SnapRight, WinMaximize, WinRestore, MinimizeAll, TileWindows] {
+        v.push(Row::Hotkey(a));
+    }
+    v.push(head(t!("Инструменты и панели", "Tools & panels", ja: "ツールとパネル", pt: "Ferramentas e painéis", zh: "效率工具与面板")));
+    for a in [TaskManager, BarSettings, ProjectDisplay, EmojiPanel] {
+        v.push(Row::Hotkey(a));
+    }
+    v.push(head(t!("Сброс", "Reset", ja: "リセット", pt: "Restaurar", zh: "重置")));
+    v.push(Row::Item(t!("Сбросить все горячие клавиши", "Reset all shortcuts to defaults", ja: "すべてのショートカットを初期化", pt: "Restaurar atalhos padrão", zh: "恢复全部默认快捷键").into(), String::new(), Cmd::ResetHotkeys));
+    v
+}
 
 thread_local! { static EXPANDED: RefCell<Option<String>> = const { RefCell::new(None) } } // the adapter whose details show
 thread_local! { static RADIO: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) } }
@@ -645,7 +786,7 @@ fn power_rows() -> Vec<Row> {
             head(t!("Хранилище", "Storage", ja: "ストレージ", pt: "Armazenamento", zh: "存储")),
             toggle_row(t!("Контроль памяти (автоочистка)", "Storage Sense (auto cleanup)", ja: "ストレージ センサー (自動クリーンアップ)", pt: "Sensor de Armazenamento (limpeza automática)", zh: "存储感知（自动清理）"), STORAGE_SENSE, "01", 1, 0),
         ],
-        power::drives().into_iter().map(|(l, free, total)| Row::Info(tf!("Диск {}:", "Drive {}:", ja: "ドライブ {}:", pt: "Unidade {}:", zh: "驱动器 {}:", l), tf!("{} свободно из {}", "{} free of {}", ja: "{} 空き / {}", pt: "{} livres de {}", zh: "{} 可用，共 {}", power::size(free), power::size(total)))).collect(),
+        power::drives().into_iter().map(|(l, free, total)| Row::Drive(l, free, total)).collect(),
         vec![
             head(t!("Очистка диска", "Disk cleanup", ja: "ディスク クリーンアップ", pt: "Limpeza de disco", zh: "磁盘清理")),
             Row::Item(t!("Временные файлы (старше суток)", "Temporary files (older than a day)", ja: "一時ファイル (1 日以上前)", pt: "Arquivos temporários (com mais de um dia)", zh: "临时文件（超过一天）").into(), ext::temp_text(), Cmd::CleanTemp),
@@ -694,16 +835,22 @@ fn app_info(a: &ext::App) -> String {
     [a.version.clone(), size, date].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 
-fn apps_rows(list: &[ext::App]) -> Vec<Row> {
-    let mut rows = vec![Row::Header(tf!("Установленные программы: {}", "Installed programs: {}", ja: "インストール済みのプログラム: {}", pt: "Programas instalados: {}", zh: "已安装程序：{}", list.len()))];
+fn apps_rows(list: &[ext::App], query: &str) -> Vec<Row> {
+    let q = query.trim().to_lowercase();
     let by_date = BY_DATE.load(std::sync::atomic::Ordering::Relaxed);
     let order = if by_date { t!("по дате установки", "install date", ja: "インストール日", pt: "data de instalação", zh: "安装日期") } else { t!("по имени", "name", ja: "名前", pt: "nome", zh: "名称") };
-    rows.push(Row::Item(t!("Сортировка", "Sort by", ja: "並べ替え", pt: "Classificar por", zh: "排序方式").into(), order.into(), Cmd::AppsSort));
-    let mut list: Vec<&ext::App> = list.iter().collect();
+    let mut filtered: Vec<&ext::App> = list.iter().filter(|a| q.is_empty() || a.name.to_lowercase().contains(&q)).collect();
     if by_date {
-        list.sort_by(|a, b| b.date.cmp(&a.date)); // newest first, undated last
+        filtered.sort_by(|a, b| b.date.cmp(&a.date)); // newest first, undated last
     }
-    rows.extend(list.into_iter().take(400).map(|a| Row::Item(a.name.clone(), app_info(a), Cmd::Uninstall(a.uninstall.clone()))));
+    let header = if q.is_empty() {
+        tf!("Установленные программы: {}", "Installed programs: {}", ja: "インストール済みのプログラム: {}", pt: "Programas instalados: {}", zh: "已安装程序：{}", list.len())
+    } else {
+        tf!("Найдено: {} из {}", "Matching: {} of {}", ja: "一致: {} / {}", pt: "Encontrados: {} de {}", zh: "筛选结果：{} / {}", filtered.len(), list.len())
+    };
+    let mut rows = vec![Row::Header(header)];
+    rows.push(Row::Item(t!("Сортировка", "Sort by", ja: "並べ替え", pt: "Classificar por", zh: "排序方式").into(), order.into(), Cmd::AppsSort));
+    rows.extend(filtered.into_iter().take(400).map(|a| Row::Item(a.name.clone(), app_info(a), Cmd::Uninstall(a.uninstall.clone()))));
     rows
 }
 
@@ -741,18 +888,72 @@ fn menu_rows() -> Vec<Row> {
     rows
 }
 
-/// The rows of the pages that change by themselves; the others are built once.
-fn dynamic(page: usize, apps: &mut Option<Vec<ext::App>>) -> Option<Vec<Row>> {
+fn dynamic(page: usize, apps: &mut Option<Vec<ext::App>>, query: &str) -> Option<Vec<Row>> {
     match page {
         0 => Some(display_rows()),
         1 => Some(sound_rows()),
         2 => Some(power_rows()),
         NET_PAGE => Some(network_rows()),
         BT_PAGE => Some(bt_rows()),
-        APPS_PAGE => Some(apps_rows(apps.get_or_insert_with(ext::programs))),
+        APPS_PAGE => Some(apps_rows(apps.get_or_insert_with(ext::programs), query)),
         WU_PAGE => Some(wu_rows()),
         MENU_PAGE => Some(menu_rows()),
+        HOTKEYS_PAGE => Some(hotkeys_rows()),
         _ => None,
+    }
+}
+
+fn cpu_name() -> String {
+    sys::string(HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString")
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .unwrap_or_else(|| "?".into())
+}
+
+fn uptime_text() -> String {
+    let secs = unsafe { GetTickCount64() } / 1000;
+    let d = secs / 86400;
+    let h = (secs % 86400) / 3600;
+    let m = (secs % 3600) / 60;
+    if d > 0 {
+        tf!("{d} д {h} ч {m} мин", "{d}d {h}h {m}m", ja: "{d}日 {h}時間 {m}分", pt: "{d}d {h}h {m}min", zh: "{d} 天 {h} 小时 {m} 分")
+    } else if h > 0 {
+        tf!("{h} ч {m} мин", "{h}h {m}m", ja: "{h}時間 {m}分", pt: "{h}h {m}min", zh: "{h} 小时 {m} 分")
+    } else {
+        tf!("{m} мин", "{m}m", ja: "{m}分", pt: "{m}min", zh: "{m} 分钟")
+    }
+}
+
+fn specs_summary() -> String {
+    let reg = |n| sys::string(HKEY_LOCAL_MACHINE, NT, n).unwrap_or_default();
+    let build: u32 = reg("CurrentBuild").parse().unwrap_or(0);
+    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    mem.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    let ram = if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 { gb(mem.ullTotalPhys) } else { "?".into() };
+    format!(
+        "Device: {}\r\nCPU: {}\r\nRAM: {}\r\nOS: {} {} (Build {})\r\nUptime: {}",
+        std::env::var("COMPUTERNAME").unwrap_or_default(),
+        cpu_name(),
+        ram,
+        os_name(&reg("ProductName"), build),
+        reg("DisplayVersion"),
+        reg("CurrentBuild"),
+        uptime_text()
+    )
+}
+
+fn page_subtitle(i: usize) -> &'static str {
+    match i {
+        0 => t!("Разрешение, частота, масштаб, расположение и ночной свет", "Resolution, refresh rate, scale, layout and night light", ja: "解像度、リフレッシュレート、拡大縮小、配置、夜間モード", pt: "Resolução, taxa, escala, disposição e luz noturna", zh: "分辨率、刷新率、缩放、多屏排列与夜间护眼"),
+        1 => t!("Устройства вывода и ввода, громкость системы и приложений", "Output and input devices, master and per-app volume", ja: "出力・入力デバイス、システムとアプリ別の音量", pt: "Dispositivos de saída/entrada e volume por aplicativo", zh: "输入输出设备、系统音量与各应用独立音量"),
+        2 => t!("Батарея, схемы питания, состояние дисков и очистка", "Battery, power plans, drive capacity and disk cleanup", ja: "バッテリー、電源プラン、ドライブ容量とクリーンアップ", pt: "Bateria, planos de energia, discos e limpeza", zh: "电池状态、电源计划、磁盘容量可视化与快捷清理"),
+        3 => t!("Адаптеры, Wi-Fi, мобильная точка доступа, VPN и прокси", "Adapters, Wi-Fi networks, mobile hotspot, VPN and proxy", ja: "アダプター、Wi-Fi、ホットスポット、VPN、プロキシ", pt: "Adaptadores, Wi-Fi, hotspot móvel, VPN e proxy", zh: "网络适配器、Wi-Fi、移动热点、VPN 与代理"),
+        4 => t!("Беспроводные устройства, режим полёта и передача файлов", "Wireless devices, airplane mode and file transfer", ja: "Bluetooth デバイス、機内モード、ファイル転送", pt: "Dispositivos sem fio, modo avião e transferência", zh: "蓝牙设备配对管理、飞行模式与文件传输"),
+        5 => t!("Просмотр, поиск и удаление установленных программ", "Browse, filter and uninstall installed programs", ja: "インストール済みアプリの検索とアンインストール", pt: "Pesquise e desinstale programas instalados", zh: "浏览、搜索筛选与卸载已安装的应用程序"),
+        6 => t!("Проверка и установка обновлений Windows", "Check and install pending Windows updates", ja: "Windows 更新プログラムの確認とインストール", pt: "Verifique e instale atualizações do Windows", zh: "检查并安装可用的 Windows 系统更新"),
+        7 => t!("Внешний вид WinRust, язык, обои и системная тема", "WinRust appearance, language, wallpaper and Windows theme", ja: "WinRust の外観、言語、壁紙、Windows テーマ", pt: "Aparência do WinRust, idioma, papel de parede e tema", zh: "WinRust 柔和外观、界面语言、桌面壁纸与系统主题"),
+        8 => t!("Управление пунктами программ в контекстном меню", "Toggle third-party entries in the right-click context menu", ja: "右クリック メニューに追加された項目の有効・無効", pt: "Gerencie itens adicionados ao menu de contexto", zh: "管理并清理第三方程序添加到右键菜单的项目"),
+        9 => t!("Нажмите на клавишу для записи новой комбинации или переключите тумблер", "Click any keycap to record a new shortcut, or toggle it on/off", ja: "キーをクリックして新しい組み合わせを記録、またはスイッチで切替", pt: "Clique em uma tecla para gravar novo atalho ou ative/desative", zh: "点击按键标签即可录制新快捷键，点击右侧开关可单独启用或禁用"),
+        _ => t!("Сведения об устройстве, системе и времени работы", "Hardware summary, Windows version and uptime", ja: "デバイス情報、Windows の仕様と稼働時間", pt: "Especificações do dispositivo, Windows e tempo ligado", zh: "设备硬件概览、Windows 版本与系统运行时间"),
     }
 }
 
@@ -774,10 +975,14 @@ fn pages() -> Vec<Page> {
         Page {
             title: t!("Персонализация", "Personalization", ja: "個人用設定", pt: "Personalização", zh: "个性化").into(),
             rows: vec![
+                head("WinRust"),
                 Row::Cycle(t!("Язык интерфейса", "Interface language", ja: "表示言語", pt: "Idioma da interface", zh: "界面语言").into(), lang_text, Op::UiLang),
+                Row::Cycle(t!("Светлая / тёмная тема WinRust", "WinRust light / dark mode", ja: "WinRust のライト/ダーク", pt: "Modo claro/escuro WinRust", zh: "WinRust 深浅色模式").into(), wr_mode_text, Op::WinRustMode),
+                Row::Cycle(t!("Стиль оформления WinRust", "WinRust visual style", ja: "WinRust のスタイル", pt: "Estilo visual WinRust", zh: "WinRust 主题样式").into(), wr_style_text, Op::WinRustStyle),
+                Row::Cycle(t!("Размер шрифта WinRust", "WinRust font scale", ja: "WinRust の文字サイズ", pt: "Tamanho da fonte WinRust", zh: "WinRust 字体缩放").into(), wr_font_pct_text, Op::WinRustFontPct),
                 head(t!("Фон рабочего стола", "Desktop background", ja: "デスクトップの背景", pt: "Plano de fundo", zh: "桌面背景")),
                 Row::Item(t!("Выбрать картинку…", "Choose a picture…", ja: "画像を選択…", pt: "Escolher imagem…", zh: "选择图片…").into(), sys::wallpaper_name(), Cmd::Wallpaper),
-                head(t!("Оформление", "Appearance", ja: "外観", pt: "Aparência", zh: "外观")),
+                head(t!("Оформление Windows", "Windows appearance", ja: "Windows の外観", pt: "Aparência do Windows", zh: "Windows 系统外观")),
                 toggle_row(t!("Тёмная тема для приложений", "Dark theme for apps", ja: "アプリのダーク テーマ", pt: "Tema escuro para apps", zh: "应用深色主题"), PERSONALIZE, "AppsUseLightTheme", 0, 1),
                 toggle_row(t!("Тёмная тема для системы", "Dark theme for the system", ja: "システムのダーク テーマ", pt: "Tema escuro para o sistema", zh: "系统深色主题"), PERSONALIZE, "SystemUsesLightTheme", 0, 1),
                 toggle_row(t!("Эффекты прозрачности", "Transparency effects", ja: "透明効果", pt: "Efeitos de transparência", zh: "透明效果"), PERSONALIZE, "EnableTransparency", 1, 1),
@@ -785,16 +990,21 @@ fn pages() -> Vec<Page> {
             ],
         },
         Page { title: t!("Меню правой кнопки", "Right-click menu", ja: "右クリック メニュー", pt: "Menu do botão direito", zh: "右键菜单").into(), rows: menu_rows() },
+        Page { title: t!("Горячие клавиши", "Shortcuts", ja: "ショートカット", pt: "Atalhos", zh: "快捷键").into(), rows: hotkeys_rows() },
         Page {
             title: t!("О системе", "About", ja: "バージョン情報", pt: "Sobre", zh: "关于").into(),
             rows: vec![
                 head(t!("Устройство", "Device", ja: "デバイス", pt: "Dispositivo", zh: "设备")),
                 Row::Info(t!("Имя компьютера", "Computer name", ja: "コンピューター名", pt: "Nome do computador", zh: "计算机名").into(), std::env::var("COMPUTERNAME").unwrap_or_default()),
+                Row::Info(t!("Процессор", "Processor", ja: "プロセッサ", pt: "Processador", zh: "处理器").into(), cpu_name()),
                 Row::Info(t!("Оперативная память", "Memory", ja: "メモリ", pt: "Memória", zh: "内存").into(), ram),
+                Row::Info(t!("Время работы", "Uptime", ja: "稼働時間", pt: "Tempo ligado", zh: "运行时间").into(), uptime_text()),
                 head("Windows"),
                 Row::Info(t!("Выпуск", "Edition", ja: "エディション", pt: "Edição", zh: "发行版").into(), os_name(&reg("ProductName"), build)),
                 Row::Info(t!("Версия", "Version", ja: "バージョン", pt: "Versão", zh: "版本").into(), reg("DisplayVersion")),
                 Row::Info(t!("Сборка", "Build", ja: "ビルド", pt: "Compilação", zh: "内部版本").into(), reg("CurrentBuild")),
+                head(t!("Действия", "Actions", ja: "操作", pt: "Ações", zh: "快捷操作")),
+                Row::Item(t!("Копировать характеристики", "Copy system specifications", ja: "システム情報をコピー", pt: "Copiar especificações", zh: "复制系统配置信息").into(), String::new(), Cmd::CopySpecs),
             ],
         },
     ]
@@ -812,6 +1022,7 @@ struct Theme {
     bg: u32,
     side: u32,
     card: u32,
+    border: u32,
     sep: u32,
     hover: u32,
     sel: u32,
@@ -826,23 +1037,25 @@ fn theme() -> Theme {
     let p = winrust_common::style::pal();
     let up = |t: f32| mix(p.bg, p.text, t);
     let card = winrust_common::style::card();
-    Theme { bg: p.bg, side: up(0.03), card, sep: up(0.1), hover: mix(card, p.text, 0.045), sel: up(0.1), accent: p.accent, fg: p.text, dim: p.dim, off: up(0.2), square: winrust_common::style::style().square() }
+    let border = winrust_common::style::card_border();
+    Theme { bg: p.bg, side: up(if winrust_common::style::light() { 0.028 } else { 0.025 }), card, border, sep: mix(card, p.text, 0.08), hover: mix(card, p.text, 0.045), sel: card, accent: p.accent, fg: p.text, dim: p.dim, off: up(0.18), square: winrust_common::style::style().square() }
 }
 
 use winrust_common::style::rgb;
 
-/// Icon and tile colour of each page, in the order of `pages()` (the coloured squares of macOS' System Settings).
-const ICONS: [(&str, u32); 10] = [
-    ("\u{E7F4}", rgb(10, 132, 255)),
-    ("\u{E767}", rgb(255, 55, 95)),
-    ("\u{E7E8}", rgb(48, 209, 88)),
-    ("\u{E774}", rgb(50, 173, 230)),
-    ("\u{E702}", rgb(0, 122, 255)),
-    ("\u{E71D}", rgb(255, 159, 10)),
-    ("\u{E895}", rgb(52, 199, 89)),
-    ("\u{E771}", rgb(191, 90, 242)),
-    ("\u{E8FD}", rgb(255, 159, 10)),
-    ("\u{E946}", rgb(142, 142, 147)),
+/// Soft pastel icon colours for each page, in the order of `pages()`.
+const ICONS: [(&str, u32); 11] = [
+    ("\u{E7F4}", rgb(96, 152, 220)),
+    ("\u{E767}", rgb(216, 108, 136)),
+    ("\u{E7E8}", rgb(82, 178, 128)),
+    ("\u{E774}", rgb(94, 168, 206)),
+    ("\u{E702}", rgb(118, 146, 222)),
+    ("\u{E71D}", rgb(216, 156, 78)),
+    ("\u{E895}", rgb(92, 182, 138)),
+    ("\u{E771}", rgb(172, 122, 210)),
+    ("\u{E8FD}", rgb(206, 154, 88)),
+    ("\u{E765}", rgb(108, 158, 214)),
+    ("\u{E946}", rgb(138, 146, 160)),
 ];
 
 /// Fills `r`; `d` is the corner diameter (0 = square corners). Rounded shapes go through GDI+ for smooth edges;
@@ -902,12 +1115,14 @@ unsafe fn text_width(dc: HDC, font: isize, s: &str) -> i32 {
     }
 }
 
-const SIDE: i32 = 248;
-const ROW_H: i32 = 52;
-const ROWS_TOP: i32 = 84;
-const NAV_TOP: i32 = 14;
-const NAV_H: i32 = 40;
-const COL_MAX: i32 = 760;
+const SIDE: i32 = 264;
+const ROW_H: i32 = 56;
+const ROWS_TOP: i32 = 96;
+const SEARCH_TOP: i32 = 16;
+const SEARCH_H: i32 = 36;
+const NAV_TOP: i32 = 66;
+const NAV_H: i32 = 42;
+const COL_MAX: i32 = 800;
 
 /// Left and right edge of the content column (device px): at most `COL_MAX` wide, centred in the space beside the sidebar.
 fn col(cw: i32, dpi: i32) -> (i32, i32) {
@@ -977,7 +1192,7 @@ fn max_scroll(rows: usize, ch: i32) -> i32 {
 unsafe fn frame(hwnd: HWND) {
     let t = theme();
     let set = |attr: u32, v: u32| unsafe { windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(hwnd, attr, &v as *const u32 as _, 4) };
-    set(20, !winrust_common::style::style().light() as u32); // dark caption buttons, except on the light style
+    set(20, !winrust_common::style::light() as u32); // dark caption buttons, except on the light style
     set(35, t.side); // caption colour: one surface with the sidebar
     set(36, t.fg); // caption text
     set(34, t.sep); // border
@@ -1030,67 +1245,181 @@ unsafe fn paint(hwnd: HWND) {
                 shape(mem, RECT { left: kx, top: tp + p(2), right: kx + k, bottom: tp + p(2) + k }, if on.is_none() { mix(t.fg, t.card, 0.5) } else { rgb(255, 255, 255) }, rd(k));
             };
             shape(mem, rc, t.bg, 0);
-            // sidebar: one surface with the title bar, a hairline to the content
+            // sidebar: soft surface with search box and pastel icon navigation
             winrust_common::style::backdrop(mem, RECT { left: p(SIDE), ..rc }, a.dpi as f32 / 96.0);
             shape(mem, RECT { left: 0, top: 0, right: p(SIDE), bottom: ch }, t.side, 0);
-            shape(mem, RECT { left: p(SIDE), top: 0, right: p(SIDE) + 1, bottom: ch }, t.sep, 0);
+            shape(mem, RECT { left: p(SIDE), top: 0, right: p(SIDE) + 1, bottom: ch }, t.border, 0);
+
+            // Search box in sidebar
+            let sr = RECT { left: p(14), top: p(SEARCH_TOP), right: p(SIDE - 14), bottom: p(SEARCH_TOP + SEARCH_H) };
+            shape(mem, sr, if a.search_focus { t.accent } else if a.search_hover { mix(t.border, t.accent, 0.45) } else { t.border }, rd(36));
+            shape(mem, inset(sr, 1), t.card, rd(34));
+            text(mem, icon_s, "\u{E721}", RECT { left: sr.left + p(10), right: sr.left + p(30), ..sr }, if a.search_focus { t.accent } else { t.dim }, DT_CENTER);
+            let mut caret_x = sr.left + p(32);
+            if a.query.is_empty() {
+                let ph = if a.page == APPS_PAGE {
+                    t!("Фильтр программ…", "Filter apps…", ja: "アプリを絞り込み…", pt: "Filtrar apps…", zh: "筛选已安装应用…")
+                } else {
+                    t!("Поиск параметров (Ctrl+F)…", "Search settings (Ctrl+F)…", ja: "設定を検索 (Ctrl+F)…", pt: "Buscar ajustes (Ctrl+F)…", zh: "搜索设置 (Ctrl+F)…")
+                };
+                text(mem, small, ph, RECT { left: sr.left + p(32), right: sr.right - p(10), ..sr }, t.dim, DT_LEFT);
+            } else {
+                text(mem, small, &a.query, RECT { left: sr.left + p(32), right: sr.right - p(28), ..sr }, t.fg, DT_LEFT);
+                let of = SelectObject(mem, small as HGDIOBJ);
+                let mut tr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                DrawTextW(mem, wide(&a.query).as_ptr(), -1, &mut tr, DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
+                SelectObject(mem, of);
+                caret_x = (sr.left + p(32) + tr.right - tr.left + p(1)).min(sr.right - p(30));
+                text(mem, icon_s, "\u{E711}", RECT { left: sr.right - p(26), right: sr.right - p(6), ..sr }, t.dim, DT_CENTER);
+            }
+            if a.search_focus {
+                let cy0 = sr.top + p(8);
+                let cy1 = sr.bottom - p(8);
+                if a.caret_on {
+                    shape(mem, RECT { left: caret_x, top: cy0, right: caret_x + p(2).max(2), bottom: cy1 }, t.accent, 0);
+                }
+                SetCaretPos(caret_x, cy0);
+            }
+
+            let global_search = !a.query.trim().is_empty() && a.page != APPS_PAGE;
+            let light = winrust_common::style::light();
             for (i, pg) in a.pages.iter().enumerate() {
-                let r = RECT { left: p(10), top: p(NAV_TOP + NAV_H * i as i32), right: p(SIDE - 10), bottom: p(NAV_TOP + NAV_H * (i as i32 + 1) - 2) };
-                let sel = i == a.page;
+                let r = RECT { left: p(14), top: p(NAV_TOP + NAV_H * i as i32), right: p(SIDE - 14), bottom: p(NAV_TOP + NAV_H * (i as i32 + 1) - 4) };
+                let sel = !global_search && i == a.page;
                 if sel {
-                    shape(mem, r, t.sel, rd(8));
+                    if light && !t.square {
+                        shape(mem, RECT { top: r.top + p(1), bottom: r.bottom + p(2), ..r }, mix(t.side, t.dim, 0.14), rd(24));
+                    }
+                    shape(mem, r, t.border, rd(22));
+                    shape(mem, inset(r, 1), t.sel, rd(20));
+                    shape(mem, RECT { left: r.left + p(4), top: r.top + p(10), right: r.left + p(7), bottom: r.bottom - p(10) }, t.accent, rd(4));
+                } else if a.side_hover == Some(i) {
+                    shape(mem, r, mix(t.side, t.fg, 0.05), rd(22));
                 }
                 let (glyph, tile) = ICONS.get(i).copied().unwrap_or(("", t.dim));
-                let s = p(26);
-                let tr = RECT { left: r.left + p(8), top: (r.top + r.bottom - s) / 2, right: r.left + p(8) + s, bottom: (r.top + r.bottom + s) / 2 };
+                let s = p(28);
+                let tr = RECT { left: r.left + p(12), top: (r.top + r.bottom - s) / 2, right: r.left + p(12) + s, bottom: (r.top + r.bottom + s) / 2 };
                 if t.square {
                     text(mem, icon_s, glyph, tr, if sel { t.accent } else { t.dim }, DT_CENTER);
                 } else {
-                    shape(mem, tr, tile, p(14));
-                    text(mem, icon_s, glyph, tr, rgb(255, 255, 255), DT_CENTER);
+                    let ink = if light { mix(tile, rgb(24, 28, 34), 0.14) } else { tile };
+                    let bg_t = mix(if sel { t.sel } else { t.side }, ink, if light { 0.15 } else { 0.20 });
+                    shape(mem, tr, bg_t, p(16));
+                    text(mem, icon_s, glyph, tr, ink, DT_CENTER);
                 }
-                text(mem, body, &pg.title, RECT { left: tr.right + p(12), ..r }, if sel { t.fg } else { mix(t.dim, t.fg, 0.55) }, DT_LEFT);
+                text(mem, body, &pg.title, RECT { left: tr.right + p(12), right: r.right - p(8), ..r }, if sel { t.fg } else { mix(t.dim, t.fg, 0.55) }, DT_LEFT);
             }
             let Some(pg) = a.pages.get(a.page) else { return };
             let (cl, cr) = col(cw, a.dpi);
-            text(mem, title, &pg.title, RECT { left: cl + p(4), top: p(18), right: cr, bottom: p(70) }, t.fg, DT_LEFT);
+            let search_rows: Vec<Row>;
+            let (page_title_str, page_sub_str, active_rows): (&str, &str, &[Row]) = if global_search {
+                let q = a.query.trim().to_lowercase();
+                let mut found = Vec::new();
+                for (pi, page_ref) in a.pages.iter().enumerate() {
+                    let title_hit = page_ref.title.to_lowercase().contains(&q);
+                    let mut hits = Vec::new();
+                    for rw in &page_ref.rows {
+                        let lbl = match rw {
+                            Row::Toggle { label, .. } | Row::Info(label, _) | Row::Cycle(label, _, _) | Row::Slider(label, _) | Row::Item(label, _, _) | Row::Switch(label, _, _) => Some(label.as_str()),
+                            Row::Adapter(ad, _) => Some(ad.name.as_str()),
+                            Row::Wifi(nw, _) => Some(nw.ssid.as_str()),
+                            Row::Menu(e) => Some(e.name.as_str()),
+                            Row::Hotkey(act) => Some(hk_label(*act)),
+                            _ => None,
+                        };
+                        if let Some(l) = lbl {
+                            if title_hit || l.to_lowercase().contains(&q) {
+                                hits.push(Row::Item(l.to_string(), page_ref.title.clone(), Cmd::Jump(pi)));
+                            }
+                        }
+                    }
+                    if !hits.is_empty() {
+                        found.push(Row::Header(page_ref.title.clone()));
+                        found.extend(hits.into_iter().take(6));
+                    }
+                }
+                if found.is_empty() {
+                    found.push(Row::Header(t!("Ничего не найдено", "No matching settings", ja: "一致する設定はありません", pt: "Nenhum ajuste encontrado", zh: "未找到匹配的设置项").into()));
+                }
+                search_rows = found;
+                (
+                    t!("Результаты поиска", "Search results", ja: "検索結果", pt: "Resultados da busca", zh: "搜索结果"),
+                    t!("Нажмите на пункт, чтобы перейти в нужный раздел (Esc — очистить)", "Click any item to jump to its page (Esc clears search)", ja: "クリックで該当ページへ移動します (Esc でクリア)", pt: "Clique em um item para ir à página (Esc limpa)", zh: "点击任意项跳转到对应页面（按 Esc 清除搜索）"),
+                    &search_rows,
+                )
+            } else {
+                (pg.title.as_str(), page_subtitle(a.page), &pg.rows)
+            };
+            text(mem, title, page_title_str, RECT { left: cl + p(4), top: p(16), right: cr, bottom: p(56) }, t.fg, DT_LEFT);
+            text(mem, small, page_sub_str, RECT { left: cl + p(4), top: p(56), right: cr, bottom: p(78) }, t.dim, DT_LEFT);
             // rows scroll under the title: nothing is drawn above their top edge
             let saved = SaveDC(mem);
             IntersectClipRect(mem, p(SIDE) + 1, p(ROWS_TOP - 8), cw, ch);
-            let scroll = a.scroll.min(max_scroll(pg.rows.len(), ch * 96 / a.dpi.max(1)));
-            let n = pg.rows.len();
-            let is_head = |i: usize| matches!(pg.rows.get(i), Some(Row::Header(_)));
-            for (i, row) in pg.rows.iter().enumerate() {
+            let ch_log = ch * 96 / a.dpi.max(1);
+            let max_s = max_scroll(active_rows.len(), ch_log);
+            let scroll = a.scroll.min(max_s);
+            let n = active_rows.len();
+            let is_head = |i: usize| matches!(active_rows.get(i), Some(Row::Header(_)));
+
+            // Paint one soft bordered rounded card per contiguous group of non-header rows
+            let mut gi = 0;
+            while gi < n {
+                if is_head(gi) {
+                    gi += 1;
+                    continue;
+                }
+                let start = gi;
+                while gi < n && !is_head(gi) {
+                    gi += 1;
+                }
+                let gr = RECT { left: cl, top: p(ROWS_TOP + ROW_H * start as i32 - scroll), right: cr, bottom: p(ROWS_TOP + ROW_H * gi as i32 - scroll) };
+                if gr.bottom >= 0 && gr.top <= ch {
+                    let rad = rd(14) * 2;
+                    if light && !t.square {
+                        shape(mem, RECT { top: gr.top + p(2), bottom: gr.bottom + p(3), ..gr }, mix(t.bg, t.dim, 0.12), rad + p(2));
+                    }
+                    shape(mem, gr, t.border, rad);
+                    shape(mem, inset(gr, 1), t.card, (rad - 2).max(0));
+                }
+            }
+
+            for (i, row) in active_rows.iter().enumerate() {
                 let y = p(ROWS_TOP + ROW_H * i as i32 - scroll);
                 let r = RECT { left: cl, top: y, right: cr, bottom: y + p(ROW_H) };
                 if r.bottom < 0 || r.top > ch {
                     continue;
                 }
                 if let Row::Header(s) = row {
-                    text(mem, section, s, RECT { left: cl + p(16), top: r.bottom - p(30), right: cr, bottom: r.bottom - p(8) }, t.dim, DT_LEFT);
+                    text(mem, section, s, RECT { left: cl + p(8), top: r.bottom - p(30), right: cr, bottom: r.bottom - p(8) }, t.dim, DT_LEFT);
                     continue;
                 }
-                // grouped card: rounded at the top of a group and at its bottom, hairlines between its rows
-                let (first, last) = (i == 0 || is_head(i - 1), i + 1 == n || is_head(i + 1));
-                // each row paints only its own slot: a rounded half where the group starts or ends, a square half elsewhere
-                let (rad, mid) = (rd(12), (r.top + r.bottom) / 2);
-                shape(mem, RECT { bottom: mid + 1, ..r }, t.card, if first { rad * 2 } else { 0 });
-                shape(mem, RECT { top: mid, ..r }, t.card, if last { rad * 2 } else { 0 });
-                if first {
-                    shape(mem, RECT { top: r.top + rad, bottom: mid + 1, ..r }, t.card, 0); // squares the bottom corners of the top half
-                }
-                if last {
-                    shape(mem, RECT { top: mid, bottom: r.bottom - rad, ..r }, t.card, 0);
-                }
+                let first = i == 0 || is_head(i - 1);
                 if !first {
-                    shape(mem, RECT { left: r.left + p(16), top: r.top, right: r.right - p(16), bottom: r.top + 1 }, t.sep, 0);
+                    shape(mem, RECT { left: r.left + p(18), top: r.top, right: r.right - p(18), bottom: r.top + 1 }, t.sep, 0);
                 }
                 if a.hover == Some(i) {
-                    shape(mem, inset(r, p(4)), t.hover, rd(9) * 2);
+                    shape(mem, inset(r, p(5)), t.hover, rd(10) * 2);
                 }
-                let inner = RECT { left: r.left + p(16), right: r.right - p(16), ..r };
+                let inner = RECT { left: r.left + p(18), right: r.right - p(18), ..r };
                 match row {
                     Row::Header(_) => {}
+                    Row::Drive(letter, free, total) => {
+                        let used = total.saturating_sub(*free);
+                        let frac = if *total > 0 { (used as f64 / *total as f64).clamp(0.0, 1.0) as f32 } else { 0.0 };
+                        let pct = (frac * 100.0).round() as u32;
+                        let bar_c = if frac > 0.90 { winrust_common::style::BAD } else if frac > 0.75 { winrust_common::style::WARN } else { t.accent };
+                        let label = tf!("Диск {}:", "Drive {}:", ja: "ドライブ {}:", pt: "Unidade {}:", zh: "驱动器 {}:", letter);
+                        let detail = tf!("{} свободно из {} ({}% занято)", "{} free of {} ({}% used)", ja: "{} 空き / {} ({}% 使用)", pt: "{} livres de {} ({}% usado)", zh: "{} 可用，共 {}（已用 {}%）", power::size(*free), power::size(*total), pct);
+                        text(mem, body, &label, RECT { left: inner.left, top: r.top + p(8), right: inner.left + p(140), bottom: r.top + p(30) }, t.fg, DT_LEFT);
+                        text(mem, small, &detail, RECT { left: inner.left + p(130), top: r.top + p(8), right: inner.right, bottom: r.top + p(30) }, t.dim, DT_RIGHT);
+                        let bh = p(6);
+                        let by = r.bottom - p(16);
+                        shape(mem, RECT { left: inner.left, top: by, right: inner.right, bottom: by + bh }, t.off, rd(bh));
+                        let fw = ((inner.right - inner.left) as f32 * frac) as i32;
+                        if fw > 0 {
+                            shape(mem, RECT { left: inner.left, top: by, right: inner.left + fw.max(bh), bottom: by + bh }, bar_c, rd(bh));
+                        }
+                    }
                     Row::Menu(e) => {
                         text(mem, body, &e.name, RECT { right: inner.right - p(60), ..inner }, t.fg, DT_LEFT);
                         switch(inner, r, Some(e.on));
@@ -1218,9 +1547,53 @@ unsafe fn paint(hwnd: HWND) {
                         let pct = v.map_or("—".into(), |v| format!("{}%", (v * 100.0).round() as u32));
                         text(mem, body, &pct, RECT { right: l - p(16), ..inner }, t.dim, DT_RIGHT);
                     }
+                    Row::Hotkey(act) => {
+                        let b = winrust_common::hotkeys::get(*act);
+                        let is_rec = a.recording_hk == Some(*act);
+                        let custom = winrust_common::hotkeys::customizable(*act);
+                        let key_str = if is_rec {
+                            t!("Нажмите клавиши…", "Press shortcut…", ja: "キーを押してください…", pt: "Pressione as teclas…", zh: "请按下快捷键…").to_string()
+                        } else {
+                            winrust_common::hotkeys::format_binding(*act, b)
+                        };
+                        let sw_w = p(42);
+                        let pill_pad = p(22);
+                        let kw = (text_width(mem, small, &key_str) + pill_pad).max(p(64)).min(p(200));
+                        let pill_r = inner.right - sw_w - p(14);
+                        let pill_l = pill_r - kw;
+                        let pill = RECT { left: pill_l, top: r.top + p(13), right: pill_r, bottom: r.bottom - p(13) };
+                        text(mem, body, hk_label(*act), RECT { right: pill.left - p(12), ..inner }, if b.enabled || is_rec { t.fg } else { t.dim }, DT_LEFT);
+                        let pill_bg = if is_rec {
+                            t.accent
+                        } else if custom {
+                            mix(t.card, t.fg, if winrust_common::style::light() { 0.06 } else { 0.09 })
+                        } else {
+                            mix(t.card, t.fg, 0.03)
+                        };
+                        let pill_border = if is_rec { t.accent } else { t.border };
+                        shape(mem, pill, pill_border, rd(14));
+                        shape(mem, inset(pill, 1), pill_bg, rd(12));
+                        let pill_ink = if is_rec {
+                            winrust_common::style::on_accent()
+                        } else if b.enabled {
+                            t.fg
+                        } else {
+                            t.dim
+                        };
+                        text(mem, small, &key_str, pill, pill_ink, DT_CENTER);
+                        switch(inner, r, Some(b.enabled));
+                    }
                 }
             }
             RestoreDC(mem, saved);
+            // Thin soft floating scrollbar thumb
+            if max_s > 0 {
+                let vh = (ch - p(ROWS_TOP)).max(1);
+                let total = (ch_log + max_s).max(1);
+                let th = (vh * ch_log / total).max(p(32));
+                let ty = p(ROWS_TOP) + (vh - th) * scroll / max_s;
+                shape(mem, RECT { left: cw - p(12), top: ty, right: cw - p(7), bottom: ty + th }, mix(t.bg, t.dim, 0.5), rd(6));
+            }
             // the floating bar at the bottom: a display change to confirm, a prompt, or a Wi-Fi message
             let (r, e) = bar(cw, ch, a.dpi);
             let rad = rd(14) * 2;
@@ -1261,7 +1634,7 @@ unsafe fn paint(hwnd: HWND) {
                 let hh = ((pr.bottom - pr.top) as f32 * (0.35 + 0.65 * k)) as i32;
                 let r = if down { RECT { bottom: pr.top + hh, ..pr } } else { RECT { top: pr.bottom - hh, ..pr } };
                 let rad = rd(12) * 2;
-                let light = winrust_common::style::style().light();
+                let light = winrust_common::style::light();
                 shape(mem, RECT { left: r.left - p(2), top: r.top + p(4), right: r.right + p(2), bottom: r.bottom + p(10) }, mix(t.bg, 0, if light { 0.08 } else { 0.35 }), rad + p(8));
                 shape(mem, r, t.sep, rad);
                 shape(mem, inset(r, 1), t.card, rad);
@@ -1302,6 +1675,8 @@ unsafe fn paint(hwnd: HWND) {
 enum Act {
     Menu(String, bool),
     Page(usize),
+    SearchBox,
+    SearchClear,
     Flip(&'static str, &'static str, u32),
     Do(Op),
     Pick(Op, usize), // open the list of values of the row at this index
@@ -1310,6 +1685,37 @@ enum Act {
     Arr(i32, i32),
     Wifi(wifi::Net),
     Adapter(String),
+    HotkeyRebind(winrust_common::hotkeys::HkAction),
+    HotkeyToggle(winrust_common::hotkeys::HkAction),
+}
+
+fn global_search_rows(a: &App) -> Vec<Row> {
+    let q = a.query.trim().to_lowercase();
+    let mut found = Vec::new();
+    for (pi, page_ref) in a.pages.iter().enumerate() {
+        let title_hit = page_ref.title.to_lowercase().contains(&q);
+        let mut hits = Vec::new();
+        for rw in &page_ref.rows {
+            let lbl = match rw {
+                Row::Toggle { label, .. } | Row::Info(label, _) | Row::Cycle(label, _, _) | Row::Slider(label, _) | Row::Item(label, _, _) | Row::Switch(label, _, _) => Some(label.as_str()),
+                Row::Adapter(ad, _) => Some(ad.name.as_str()),
+                Row::Wifi(nw, _) => Some(nw.ssid.as_str()),
+                Row::Menu(e) => Some(e.name.as_str()),
+                Row::Hotkey(act) => Some(hk_label(*act)),
+                _ => None,
+            };
+            if let Some(l) = lbl {
+                if title_hit || l.to_lowercase().contains(&q) {
+                    hits.push(Row::Item(l.to_string(), page_ref.title.clone(), Cmd::Jump(pi)));
+                }
+            }
+        }
+        if !hits.is_empty() {
+            found.push(Row::Header(page_ref.title.clone()));
+            found.extend(hits.into_iter().take(6));
+        }
+    }
+    found
 }
 
 /// The row under client y (device px), None above the rows or past the last one.
@@ -1318,15 +1724,33 @@ fn row_at_scrolled(a: &App, y: i32) -> Option<usize> {
     if y < p(ROWS_TOP - 8) {
         return None;
     }
-    let rows = &a.pages.get(a.page)?.rows;
-    row_at(y + p(a.scroll), p(ROWS_TOP), p(ROW_H), rows.len())
+    let len = if !a.query.trim().is_empty() && a.page != APPS_PAGE {
+        global_search_rows(a).len()
+    } else {
+        a.pages.get(a.page)?.rows.len()
+    };
+    row_at(y + p(a.scroll), p(ROWS_TOP), p(ROW_H), len)
 }
 
 fn click(x: i32, y: i32, cw: i32) -> Option<Act> {
     APP.with_borrow(|a| {
         let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
         if x < p(SIDE) {
+            let sr = RECT { left: p(14), top: p(SEARCH_TOP), right: p(SIDE - 14), bottom: p(SEARCH_TOP + SEARCH_H) };
+            if x >= sr.left && x < sr.right && y >= sr.top && y < sr.bottom {
+                if !a.query.is_empty() && x >= sr.right - p(28) {
+                    return Some(Act::SearchClear);
+                }
+                return Some(Act::SearchBox);
+            }
             return row_at(y, p(NAV_TOP), p(NAV_H), a.pages.len()).map(Act::Page);
+        }
+        if !a.query.trim().is_empty() && a.page != APPS_PAGE {
+            let rows = global_search_rows(a);
+            return match rows.get(row_at_scrolled(a, y)?)? {
+                Row::Item(_, _, cmd) => Some(Act::Cmd(cmd.clone())),
+                _ => None,
+            };
         }
         let rows = &a.pages.get(a.page)?.rows;
         match rows.get(row_at_scrolled(a, y)?)? {
@@ -1346,7 +1770,16 @@ fn click(x: i32, y: i32, cw: i32) -> Option<Act> {
             Row::Menu(e) => Some(Act::Menu(e.clsid.clone(), !e.on)),
             Row::Adapter(ad, _) => Some(Act::Adapter(ad.name.clone())),
             Row::Switch(_, _, op) => Some(Act::Do(*op)),
-            Row::Info(..) | Row::Header(_) => None,
+            Row::Hotkey(act) => {
+                let (_, cr) = col(cw, a.dpi);
+                let sw_left = cr - p(18) - p(42) - p(6);
+                if x >= sw_left || !winrust_common::hotkeys::customizable(*act) {
+                    Some(Act::HotkeyToggle(*act))
+                } else {
+                    Some(Act::HotkeyRebind(*act))
+                }
+            }
+            Row::Info(..) | Row::Header(_) | Row::Drive(..) => None,
         }
     })
 }
@@ -1401,8 +1834,69 @@ unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
 }
 
 static MAIN: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static HK_HOOK: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 const WM_NOTE: u32 = 0x8000 + 3; // WM_APP + 3: lParam is a Box<String> for the bottom bar
 const WM_REFRESH: u32 = 0x8000 + 4; // WM_APP + 4: a thread finished, read the page again
+const WM_HK_RECORDED: u32 = 0x8000 + 5; // WM_APP + 5: wp = mods, lp = vk (0 = cancel)
+
+unsafe extern "system" fn hk_record_hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        if n >= 0 && (w == WM_KEYDOWN as usize || w == WM_SYSKEYDOWN as usize) {
+            let k = &*(l as *const KBDLLHOOKSTRUCT);
+            if k.flags & LLKHF_INJECTED == 0 {
+                let vk = k.vkCode as u16;
+                let held = |v: u16| GetAsyncKeyState(v as i32) < 0;
+                let mods: u8 = (held(VK_CONTROL) as u8)
+                    | ((held(VK_MENU) as u8) << 1)
+                    | ((held(VK_SHIFT) as u8) << 2)
+                    | (((held(VK_LWIN) || held(VK_RWIN)) as u8) << 3);
+                if vk == VK_ESCAPE && mods == 0 {
+                    let h = MAIN.load(std::sync::atomic::Ordering::Relaxed) as HWND;
+                    if !h.is_null() {
+                        PostMessageW(h, WM_HK_RECORDED, 0, 0);
+                    }
+                    return 1;
+                }
+                if !winrust_common::hotkeys::is_modifier_vk(vk) && (mods != 0 || (0x70..=0x7B).contains(&vk) || vk == 0x2C) {
+                    if mods & winrust_common::hotkeys::MOD_WIN != 0 {
+                        keybd_event(0xE8, 0, 0, 0);
+                        keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                    }
+                    let h = MAIN.load(std::sync::atomic::Ordering::Relaxed) as HWND;
+                    if !h.is_null() {
+                        PostMessageW(h, WM_HK_RECORDED, mods as usize, vk as isize);
+                    }
+                    return 1;
+                }
+            }
+        }
+        CallNextHookEx(null_mut(), n, w, l)
+    }
+}
+
+unsafe fn start_hk_record(act: winrust_common::hotkeys::HkAction) {
+    unsafe {
+        stop_hk_record();
+        winrust_common::hotkeys::notify_recording(true);
+        let h = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hk_record_hook), GetModuleHandleW(null()), 0);
+        HK_HOOK.store(h as isize, std::sync::atomic::Ordering::Relaxed);
+        APP.with_borrow_mut(|a| {
+            a.recording_hk = Some(act);
+            a.msg = Some(tf!("Запись для «{}» — нажмите новую комбинацию (Esc — отмена)", "Recording “{}” — press a key combo (Esc to cancel)", ja: "「{}」を記録中 — 新しいキーを押してください (Esc で取消)", pt: "Gravando “{}” — pressione uma combinação (Esc cancela)", zh: "正在录制「{}」— 请直接按下新的快捷键组合（按 Esc 取消）", hk_label(act)));
+        });
+    }
+}
+
+unsafe fn stop_hk_record() {
+    unsafe {
+        let old = HK_HOOK.swap(0, std::sync::atomic::Ordering::Relaxed);
+        if old != 0 {
+            UnhookWindowsHookEx(old as HHOOK);
+        }
+        winrust_common::hotkeys::notify_recording(false);
+        APP.with_borrow_mut(|a| a.recording_hk = None);
+    }
+}
 
 /// Asks the window (from any thread) to read the page again.
 fn ping() {
@@ -1421,8 +1915,8 @@ fn note(s: String) {
 /// outside the borrow of the state: the Win32/COM calls that read them can run the window procedure (STA message pumping).
 unsafe fn refresh_page(hwnd: HWND) {
     unsafe {
-        let (page, busy, mut apps) = APP.with_borrow_mut(|a| (a.page, a.pick.is_some() || a.drag.is_some() || a.arr.is_some(), a.apps.take()));
-        let (rows, layout) = if busy { (None, None) } else { (dynamic(page, &mut apps), (page == 0).then(display::layout)) };
+        let (page, busy, mut apps, query) = APP.with_borrow_mut(|a| (a.page, a.pick.is_some() || a.drag.is_some() || a.arr.is_some(), a.apps.take(), a.query.clone()));
+        let (rows, layout) = if busy { (None, None) } else { (dynamic(page, &mut apps, &query), (page == 0).then(display::layout)) };
         APP.with_borrow_mut(|a| {
             a.apps = apps;
             if let Some(l) = layout {
@@ -1446,7 +1940,8 @@ unsafe fn goto(hwnd: HWND, i: usize) {
         close_prompt(hwnd);
         APP.with_borrow_mut(|a| {
             (a.pick, a.armed) = (None, None);
-            (a.page, a.scroll, a.hover) = (i, 0, None);
+            (a.page, a.scroll, a.hover, a.search_focus) = (i, 0, None, false);
+            a.query.clear();
             if i == APPS_PAGE {
                 a.apps = None; // read the programs again
             }
@@ -1513,8 +2008,23 @@ unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                     }
                     Cmd::Wallpaper => {
                         if sys::pick_wallpaper(hwnd).is_ok() {
-                            say(t!("Обои изменены", "Wallpaper changed", ja: "壁紙を変更しました", pt: "Plano de fundo alterado").into());
+                            say(t!("Обои изменены", "Wallpaper changed", ja: "壁紙を変更しました", pt: "Plano de fundo alterado", zh: "壁纸已更换").into());
                         }
+                    }
+                    Cmd::CopySpecs => {
+                        if winrust_common::copy_text(&specs_summary()) {
+                            say(t!("Сведения о системе скопированы в буфер обмена", "System specifications copied to clipboard", ja: "システム情報をクリップボードにコピーしました", pt: "Especificações copiadas", zh: "系统配置信息已复制到剪贴板").into());
+                        }
+                    }
+                    Cmd::ResetHotkeys => {
+                        stop_hk_record();
+                        winrust_common::hotkeys::reset_all();
+                        say(t!("Все горячие клавиши восстановлены по умолчанию", "All shortcuts restored to defaults", ja: "すべてのショートカットを初期化しました", pt: "Todos os atalhos foram restaurados", zh: "已恢复全部默认快捷键").into());
+                        refresh_page(hwnd);
+                    }
+                    Cmd::Jump(target_page) => {
+                        goto(hwnd, target_page);
+                        return;
                     }
                     Cmd::EmptyBin => {
                         if ext::empty_bin(hwnd) {
@@ -1560,7 +2070,11 @@ unsafe fn clamp_scroll(hwnd: HWND, by: i32) {
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut rc);
         APP.with_borrow_mut(|a| {
-            let n = a.pages.get(a.page).map_or(0, |p| p.rows.len());
+            let n = if !a.query.trim().is_empty() && a.page != APPS_PAGE {
+                global_search_rows(a).len()
+            } else {
+                a.pages.get(a.page).map_or(0, |p| p.rows.len())
+            };
             a.scroll = (a.scroll + by).clamp(0, max_scroll(n, rc.bottom * 96 / a.dpi.max(1)));
         });
     }
@@ -1876,6 +2390,53 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 refresh_page(hwnd);
                 0
             }
+            WM_HK_RECORDED => {
+                let rec = APP.with_borrow(|a| a.recording_hk);
+                stop_hk_record();
+                if let Some(act) = rec {
+                    let (mods, vk) = (wp as u8, lp as u16);
+                    if vk == 0 {
+                        APP.with_borrow_mut(|a| a.msg = None);
+                    } else {
+                        winrust_common::hotkeys::set_combo(act, mods, vk);
+                        let txt = winrust_common::hotkeys::format_binding(act, winrust_common::hotkeys::get(act));
+                        APP.with_borrow_mut(|a| a.msg = Some(tf!("«{}» → {}", "“{}” → {}", ja: "「{}」→ {}", pt: "“{}” → {}", zh: "已将「{}」设为 {}", hk_label(act), txt)));
+                    }
+                    refresh_page(hwnd);
+                }
+                0
+            }
+            WM_KILLFOCUS => {
+                if APP.with_borrow(|a| a.recording_hk.is_some()) {
+                    stop_hk_record();
+                    APP.with_borrow_mut(|a| a.msg = None);
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
+            WM_TIMER if wp == 5 => {
+                let focused = APP.with_borrow_mut(|a| {
+                    if a.search_focus {
+                        a.caret_on = !a.caret_on;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if focused {
+                    InvalidateRect(hwnd, null(), 0);
+                } else {
+                    KillTimer(hwnd, 5);
+                }
+                0
+            }
+            WM_SETCURSOR if (lp & 0xFFFF) as u32 == HTCLIENT => {
+                if APP.with_borrow(|a| a.search_hover) {
+                    SetCursor(LoadCursorW(null_mut(), IDC_IBEAM));
+                    return 1;
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             WM_TIMER if wp == 3 => {
                 KillTimer(hwnd, 3);
                 if let Some((ssid, ..)) = APP.with_borrow_mut(|a| a.connecting.take()) {
@@ -1977,8 +2538,29 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 let changed = APP.with_borrow_mut(|a| {
                     let side = a.dpi * SIDE / 96;
-                    let now = a.pages.get(a.page).and_then(|pg| (x >= side).then(|| row_at_scrolled(a, y)).flatten().filter(|&i| !matches!(pg.rows[i], Row::Info(..) | Row::Header(_) | Row::Arrange(_))));
-                    std::mem::replace(&mut a.hover, now) != now
+                    let sx0 = a.dpi * 14 / 96;
+                    let sx1 = side - a.dpi * 14 / 96;
+                    let sy0 = a.dpi * SEARCH_TOP / 96;
+                    let sy1 = a.dpi * (SEARCH_TOP + SEARCH_H) / 96;
+                    let over_search = x >= sx0 && x < sx1 && y >= sy0 && y < sy1;
+                    let sc_search = std::mem::replace(&mut a.search_hover, over_search) != over_search;
+                    let sh = if x < side {
+                        row_at(y, a.dpi * NAV_TOP / 96, a.dpi * NAV_H / 96, a.pages.len())
+                    } else {
+                        None
+                    };
+                    let sc = std::mem::replace(&mut a.side_hover, sh) != sh;
+                    let now = if x >= side {
+                        if !a.query.trim().is_empty() && a.page != APPS_PAGE {
+                            let sr = global_search_rows(a);
+                            row_at_scrolled(a, y).filter(|&i| matches!(sr.get(i), Some(Row::Item(..))))
+                        } else {
+                            a.pages.get(a.page).and_then(|pg| row_at_scrolled(a, y).filter(|&i| !matches!(pg.rows[i], Row::Info(..) | Row::Header(_) | Row::Arrange(_) | Row::Drive(..))))
+                        }
+                    } else {
+                        None
+                    };
+                    sc_search || sc || std::mem::replace(&mut a.hover, now) != now
                 });
                 if changed {
                     InvalidateRect(hwnd, null(), 0);
@@ -1986,7 +2568,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_MOUSELEAVE => {
-                if APP.with_borrow_mut(|a| a.hover.take().is_some()) {
+                if APP.with_borrow_mut(|a| a.hover.take().is_some() | a.side_hover.take().is_some() | std::mem::replace(&mut a.search_hover, false)) {
                     InvalidateRect(hwnd, null(), 0);
                 }
                 0
@@ -2031,6 +2613,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 // a finished Wi-Fi message goes with the next click; a prompt or a running connection keeps its own
                 APP.with_borrow_mut(|a| {
+                    a.search_focus = false;
                     if a.prompt.is_none() && a.connecting.is_none() {
                         a.msg = None;
                     }
@@ -2068,6 +2651,24 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             SetCapture(hwnd);
                         }
                     }
+                    Some(Act::SearchBox) => {
+                        APP.with_borrow_mut(|a| {
+                            a.search_focus = true;
+                            a.caret_on = true;
+                        });
+                        CreateCaret(hwnd, null_mut(), 1, 16);
+                        SetTimer(hwnd, 5, 530, None);
+                    }
+                    Some(Act::SearchClear) => {
+                        APP.with_borrow_mut(|a| {
+                            a.query.clear();
+                            a.scroll = 0;
+                            a.search_focus = true;
+                            a.caret_on = true;
+                        });
+                        SetTimer(hwnd, 5, 530, None);
+                        refresh_page(hwnd);
+                    }
                     Some(Act::Page(i)) => goto(hwnd, i),
                     Some(Act::Flip(k, n, v)) => {
                         if sys::set_hkcu_dword(k, n, v) {
@@ -2087,7 +2688,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         EXPANDED.with_borrow_mut(|e| *e = if e.as_deref() == Some(name.as_str()) { None } else { Some(name) });
                         refresh_page(hwnd);
                     }
-                    None => {}
+                    Some(Act::HotkeyToggle(act)) => {
+                        stop_hk_record();
+                        winrust_common::hotkeys::set_enabled(act, !winrust_common::hotkeys::enabled(act));
+                        refresh_page(hwnd);
+                    }
+                    Some(Act::HotkeyRebind(act)) => {
+                        if APP.with_borrow(|a| a.recording_hk == Some(act)) {
+                            stop_hk_record();
+                            APP.with_borrow_mut(|a| a.msg = None);
+                        } else {
+                            start_hk_record(act);
+                        }
+                    }
+                    None => {
+                        stop_hk_record();
+                    }
                 }
                 InvalidateRect(hwnd, null(), 0);
                 0
@@ -2096,7 +2712,47 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 wifi_menu(hwnd, (lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
                 0
             }
+            WM_CHAR => {
+                let c = wp as u32;
+                let active = APP.with_borrow(|a| a.prompt.is_none() && a.pick.is_none() && (a.search_focus || (c >= 32 && c != 127 && a.page == APPS_PAGE)));
+                if active {
+                    let mut changed = false;
+                    APP.with_borrow_mut(|a| {
+                        a.search_focus = true;
+                        a.caret_on = true;
+                        if c == 8 {
+                            changed = a.query.pop().is_some();
+                        } else if let Some(ch) = char::from_u32(c).filter(|_| c >= 32 && c != 127) {
+                            if a.query.chars().count() < 40 {
+                                a.query.push(ch);
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            a.scroll = 0;
+                        }
+                    });
+                    if changed {
+                        if APP.with_borrow(|a| a.page == APPS_PAGE) {
+                            refresh_page(hwnd);
+                        } else {
+                            InvalidateRect(hwnd, null(), 0);
+                        }
+                    }
+                }
+                0
+            }
             WM_KEYDOWN => {
+                if wp as u16 == b'F' as u16 && GetKeyState(VK_CONTROL as i32) < 0 {
+                    APP.with_borrow_mut(|a| {
+                        a.search_focus = true;
+                        a.caret_on = true;
+                    });
+                    CreateCaret(hwnd, null_mut(), 1, 16);
+                    SetTimer(hwnd, 5, 530, None);
+                    InvalidateRect(hwnd, null(), 0);
+                    return 0;
+                }
                 match wp as u16 {
                     VK_ESCAPE | VK_UP | VK_DOWN | VK_RETURN if APP.with_borrow(|a| a.pick.is_some()) => {
                         // keys in an open list: arrows move, Enter chooses, Esc closes
@@ -2129,6 +2785,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         } else if APP.with_borrow(|a| a.prompt.is_some()) {
                             close_prompt(hwnd);
                             InvalidateRect(hwnd, null(), 0);
+                        } else if APP.with_borrow(|a| !a.query.is_empty() || a.search_focus) {
+                            APP.with_borrow_mut(|a| {
+                                a.query.clear();
+                                a.search_focus = false;
+                                a.scroll = 0;
+                            });
+                            refresh_page(hwnd);
                         } else {
                             DestroyWindow(hwnd);
                         }
@@ -2143,7 +2806,20 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 0
             }
+            0x02E0 => {
+                // WM_DPICHANGED: smoothly rescale fonts and frame when moved across monitors with different DPIs
+                let new_dpi = (wp & 0xFFFF) as i32;
+                if new_dpi > 0 {
+                    APP.with_borrow_mut(|a| a.dpi = new_dpi);
+                    refresh_fonts();
+                    let r = &*(lp as *const RECT);
+                    SetWindowPos(hwnd, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
             WM_DESTROY => {
+                stop_hk_record();
                 PostQuitMessage(0);
                 0
             }
@@ -2165,7 +2841,7 @@ fn main() {
         let (mut token, mut input): (usize, windows_sys::Win32::Graphics::GdiPlus::GdiplusStartupInput) = (0, std::mem::zeroed());
         input.GdiplusVersion = 1;
         windows_sys::Win32::Graphics::GdiPlus::GdiplusStartup(&mut token, &input, null_mut()); // for the smooth rounded shapes
-        SetProcessDPIAware();
+        winrust_common::style::enable_per_monitor_dpi();
         let dpi = GetDpiForSystem() as i32;
         let start = std::env::args().nth(1).map_or(0, |a| page_for(&a));
         let (pg, lay) = (pages(), display::layout()); // read before the borrow: COM calls inside can run the window procedure
@@ -2174,7 +2850,7 @@ fn main() {
         let (inst, class) = (GetModuleHandleW(null()), wide("WinRustSettings"));
         let wc = WNDCLASSW { style: 0, lpfnWndProc: Some(proc), cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: LoadIconW(inst, 1 as _), hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: null_mut(), lpszMenuName: null(), lpszClassName: class.as_ptr() };
         RegisterClassW(&wc);
-        let hwnd = CreateWindowExW(0, class.as_ptr(), wide(t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 940 * dpi / 96, 620 * dpi / 96, null_mut(), null_mut(), inst, null());
+        let hwnd = CreateWindowExW(0, class.as_ptr(), wide(t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 1020 * dpi / 96, 680 * dpi / 96, null_mut(), null_mut(), inst, null());
         frame(hwnd);
         MAIN.store(hwnd as isize, std::sync::atomic::Ordering::Relaxed);
         wifi::watch(hwnd);
@@ -2245,7 +2921,8 @@ mod tests {
         assert_eq!(os_name("Windows 10 Pro", 26100), "Windows 11 Pro");
         assert_eq!(os_name("Windows 10 Pro", 19045), "Windows 10 Pro");
         assert_eq!(gb(16 << 30), "16.0 GB");
-        assert_eq!((page_for("ms-settings:about"), page_for("more"), page_for("ms-settings:display"), page_for("")), (9, 0, 0, 0));
+        assert_eq!((page_for("ms-settings:about"), page_for("more"), page_for("ms-settings:display"), page_for("")), (10, 0, 0, 0));
+        assert_eq!(page_for("shortcuts"), HOTKEYS_PAGE);
         assert_eq!((page_for("ms-settings:sound"), page_for("ms-settings:personalization-colors")), (1, 7));
         assert_eq!((page_for("bluetooth"), page_for("apps"), page_for("update"), page_for("network")), (BT_PAGE, APPS_PAGE, WU_PAGE, NET_PAGE));
         assert_eq!((page_for("ms-settings:powersleep"), page_for("ms-settings:storagesense")), (2, 2));

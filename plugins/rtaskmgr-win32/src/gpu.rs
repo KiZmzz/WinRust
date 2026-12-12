@@ -30,11 +30,28 @@ unsafe extern "system" {
     fn CreateDXGIFactory1(riid: *const Guid, out: *mut *mut c_void) -> i32;
 }
 
-#[link(name = "gdi32")]
-unsafe extern "system" {
-    fn D3DKMTOpenAdapterFromLuid(p: *mut OpenFromLuid) -> i32;
-    fn D3DKMTQueryAdapterInfo(p: *mut QueryInfo) -> i32;
-    fn D3DKMTCloseAdapter(p: *mut u32) -> i32;
+type FnOpenFromLuid = unsafe extern "system" fn(*mut OpenFromLuid) -> i32;
+type FnQueryAdapterInfo = unsafe extern "system" fn(*mut QueryInfo) -> i32;
+type FnCloseAdapter = unsafe extern "system" fn(*mut u32) -> i32;
+
+/// Load D3DKMT* explicitly from gdi32.dll at runtime: MinGW's libdxgi.a erroneously exports
+/// D3DKMTCloseAdapter/D3DKMTQueryAdapterInfo and binds them to dxgi.dll (which does not export them).
+fn d3dkmt() -> Option<(FnOpenFromLuid, FnQueryAdapterInfo, FnCloseAdapter)> {
+    use std::sync::OnceLock;
+    static FNS: OnceLock<Option<(FnOpenFromLuid, FnQueryAdapterInfo, FnCloseAdapter)>> = OnceLock::new();
+    *FNS.get_or_init(|| unsafe {
+        let lib = LoadLibraryW(wide("gdi32.dll").as_ptr());
+        if lib.is_null() {
+            return None;
+        }
+        let open = GetProcAddress(lib, c"D3DKMTOpenAdapterFromLuid".as_ptr());
+        let query = GetProcAddress(lib, c"D3DKMTQueryAdapterInfo".as_ptr());
+        let close = GetProcAddress(lib, c"D3DKMTCloseAdapter".as_ptr());
+        if open.is_null() || query.is_null() || close.is_null() {
+            return None;
+        }
+        Some((std::mem::transmute(open), std::mem::transmute(query), std::mem::transmute(close)))
+    })
 }
 
 #[repr(C)]
@@ -92,17 +109,18 @@ fn directx_level(adapter: *mut c_void) -> String {
 
 /// Температура ядра GPU, °C — через D3DKMT_ADAPTER_PERFDATA (работает у NVIDIA, AMD и Intel, если драйвер её отдаёт).
 pub fn temperature(luid: (u32, i32)) -> Option<f32> {
+    let (open_fn, query_fn, close_fn) = d3dkmt()?;
     unsafe {
         let mut open = OpenFromLuid { low: luid.0, high: luid.1, handle: 0 };
-        if D3DKMTOpenAdapterFromLuid(&mut open) != 0 {
+        if open_fn(&mut open) != 0 {
             return None;
         }
         // D3DKMT_ADAPTER_PERFDATA: PhysicalAdapterIndex(4)+выравн.(4), 5×u64, затем FanRPM, Power, Temperature (в 0,1 °C), PowerStateOverride
         let mut perf = [0u8; 64];
         let mut q = QueryInfo { handle: open.handle, ty: 62 /*KMTQAITYPE_ADAPTERPERFDATA*/, data: perf.as_mut_ptr() as *mut c_void, size: perf.len() as u32 };
-        let ok = D3DKMTQueryAdapterInfo(&mut q) == 0;
+        let ok = query_fn(&mut q) == 0;
         let mut h = open.handle;
-        D3DKMTCloseAdapter(&mut h);
+        close_fn(&mut h);
         if !ok {
             return None;
         }

@@ -385,15 +385,28 @@ pub(crate) fn rx_install() -> Result<(), String> {
         let sid = &init()?.sid;
         for (i, k) in RX_FOLDERS.iter().enumerate() {
             let bak = rx_folders_bak(i);
+            let verb = k.strip_prefix("HKCU\\").expect("per-user folder binding");
             let exists = bak.try_exists().map_err(|e| format!("{}: {e}", bak.display()))?;
             if exists || (folder_verb_exists(sid, k)? && !our_folder_binding(sid, k)?) {
                 if !exists {
                     export_folder_binding(&i18n::reg::for_user(k, sid), &bak)?;
                 }
                 // Check the same format and scope that uninstall requires before replacing a binding.
-                let bytes = fs::read(&bak).map_err(|e| format!("{}: {e}", bak.display()))?;
-                let verb = k.strip_prefix("HKCU\\").expect("per-user folder binding");
-                folder_backup::retarget(&bytes, sid, verb).map_err(|e| format!("{}: {e}", bak.display()))?;
+                let mut bytes = fs::read(&bak).map_err(|e| format!("{}: {e}", bak.display()))?;
+                if let Err(e) = folder_backup::retarget(&bytes, sid, verb) {
+                    // A backup left by an earlier install (another account, an older format) failed here on every install
+                    // since, with nothing to tell the user what to do (#458). The signed-in user's own binding is still
+                    // whatever it was: export it again and keep the old file beside it for a manual restore.
+                    if our_folder_binding(sid, k)? {
+                        return Err(format!("{}: {e} — delete this file and install again", bak.display()));
+                    }
+                    let aside = bak.with_extension(format!("stale-{}.reg", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())));
+                    fs::rename(&bak, &aside).map_err(|e| format!("{}: {e}", bak.display()))?;
+                    export_folder_binding(&i18n::reg::for_user(k, sid), &bak)?;
+                    bytes = fs::read(&bak).map_err(|e| format!("{}: {e}", bak.display()))?;
+                    folder_backup::retarget(&bytes, sid, verb).map_err(|e| format!("{}: {e}", bak.display()))?;
+                    WARN.lock().unwrap().push(tf!("{k}: старый backup не подошёл ({e}), он сохранён как {}", "{k}: the old backup did not fit ({e}); it was kept as {}", ja: "{k}: 古いバックアップが一致しませんでした ({e})。{} として保存しました", pt: "{k}: o backup antigo não serviu ({e}); ele foi mantido como {}", zh: "{k}：旧备份不可用（{e}），已另存为 {}", aside.display()));
+                }
             }
         }
         // Save the baseline after staging the files, immediately before the first shell change.

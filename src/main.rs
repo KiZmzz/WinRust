@@ -43,14 +43,6 @@ use windows_sys::Win32::{
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
-const BG: u32 = rgb(32, 32, 32); // a dark setup wizard: charcoal page, near-black header, one lime accent
-const PANEL: u32 = rgb(40, 40, 40);
-const BORDER: u32 = rgb(62, 62, 62);
-const TEXT: u32 = rgb(240, 240, 240);
-const DIM: u32 = rgb(160, 160, 160);
-const ACCENT: u32 = rgb(118, 185, 0);
-const GOOD: u32 = winrust_common::style::GOOD;
-const BAD: u32 = winrust_common::style::BAD;
 const WM_DONE: u32 = WM_APP + 1;
 const WM_MOUSELEAVE: u32 = 0x02A3; // not exported by windows-sys under the enabled features
 
@@ -221,8 +213,7 @@ fn main() {
                 InvalidateRect(h as HWND, null(), 0);
             }
         });
-        DwmSetWindowAttribute(hwnd, 20, &1i32 as *const i32 as *const _, 4); // dark title bar
-        DwmSetWindowAttribute(hwnd, 35, &ui::HEAD as *const u32 as *const _, 4); // caption colour = the header's (Win11; ignored on Win10)
+        ui::apply_frame(hwnd);
         let mut m: MSG = zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
             TranslateMessage(&m);

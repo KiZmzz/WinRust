@@ -92,7 +92,7 @@ pub(crate) fn width() -> i32 {
     }
 }
 
-pub(crate) unsafe fn paint(dc: HDC, x0: i32, top: i32, bot: i32) {
+pub(crate) unsafe fn paint(dc: HDC, x0: i32, top: i32, bot: i32, bg_base: u32) {
     let t = texts();
     if t.is_empty() || vert() {
         return;
@@ -100,9 +100,10 @@ pub(crate) unsafe fn paint(dc: HDC, x0: i32, top: i32, bot: i32) {
     let [_, f_small, _, _] = bar_fonts();
     let mut x = x0 + sc(GAP);
     let (pt, pb) = (top + sc(4), bot - sc(4));
+    let pill_c = mix(bg_base, pal().text, if i18n::style::light() { 0.06 } else { 0.09 });
     for s in &t {
         let w = text_size(dc, f_small, s).0 + 2 * sc(PAD);
-        fill(dc, RECT { left: x, top: pt, right: x + w, bottom: pb }, mix(pal().bg, pal().hover, 0.8), sc(8));
+        fill(dc, RECT { left: x, top: pt, right: x + w, bottom: pb }, pill_c, rr(12));
         SelectObject(dc, f_small);
         text(dc, s, RECT { left: x, top: pt, right: x + w, bottom: pb }, pal().text, DT_CENTER);
         x += w + sc(GAP);

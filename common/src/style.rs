@@ -97,29 +97,100 @@ pub fn set_style(s: Style) {
     unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
 }
 
+/// When the bar gets out of the way (#458: it used to be one on/off switch).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hide {
+    /// Always on screen, even under a fullscreen app.
+    Never,
+    /// Only under a fullscreen app (game, F11 video, presentation) — the default.
+    Fullscreen,
+    /// When the pointer leaves it; it comes back at the screen edge.
+    Away,
+    /// Both of the above.
+    Both,
+}
+
+impl Hide {
+    pub fn name(self) -> &'static str {
+        match self {
+            Hide::Never => "never",
+            Hide::Fullscreen => "fullscreen",
+            Hide::Away => "away",
+            Hide::Both => "both",
+        }
+    }
+    /// Unknown or empty text is the default: hide under a fullscreen app only.
+    pub fn parse(s: &str) -> Hide {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "never" => Hide::Never,
+            "away" => Hide::Away,
+            "both" => Hide::Both,
+            _ => Hide::Fullscreen,
+        }
+    }
+    /// Hides when the pointer is away from the bar.
+    pub fn away(self) -> bool {
+        matches!(self, Hide::Away | Hide::Both)
+    }
+    /// Hides under a fullscreen app.
+    pub fn fullscreen(self) -> bool {
+        matches!(self, Hide::Fullscreen | Hide::Both)
+    }
+}
+
+fn hide_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("hide.txt"))
+}
+
 fn autohide_file() -> Option<PathBuf> {
     std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("autohide.txt"))
 }
 
-/// The bar hides when the pointer is away and comes back at the screen edge (off unless the file says 1). Re-read once a second.
-pub fn autohide() -> bool {
+/// When the bar hides (%ProgramData%\WinRust\hide.txt). An install that still has only the old autohide.txt keeps its
+/// setting: "1" there meant "away" as well as fullscreen. Re-read once a second.
+pub fn hide() -> Hide {
     if now_ms().saturating_sub(HIDE_AT.load(Relaxed)) > 1000 {
-        HIDE.store(autohide_file().and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|s| s.trim() == "1") as u8, Relaxed);
+        let read = hide_file().and_then(|f| std::fs::read_to_string(f).ok()).map(|s| Hide::parse(&s));
+        let old = autohide_file().and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|s| s.trim() == "1");
+        HIDE.store((read.unwrap_or(if old { Hide::Both } else { Hide::Fullscreen }) as u8) + 1, Relaxed);
         HIDE_AT.store(now_ms(), Relaxed);
     }
-    HIDE.load(Relaxed) == 1
+    match HIDE.load(Relaxed) {
+        1 => Hide::Never,
+        3 => Hide::Away,
+        4 => Hide::Both,
+        _ => Hide::Fullscreen,
+    }
 }
 
-static HIDE: AtomicU8 = AtomicU8::new(0);
+static HIDE: AtomicU8 = AtomicU8::new(0); // 0 = not read yet, else Hide + 1
 static HIDE_AT: AtomicU64 = AtomicU64::new(0);
 
-pub fn set_autohide(on: bool) {
-    HIDE.store(on as u8, Relaxed);
+pub fn set_hide(h: Hide) {
+    HIDE.store(h as u8 + 1, Relaxed);
     HIDE_AT.store(now_ms(), Relaxed);
-    if let Some(f) = autohide_file() {
+    if let Some(f) = hide_file() {
         let _ = std::fs::create_dir_all(f.parent().unwrap());
-        let _ = std::fs::write(f, if on { "1" } else { "0" });
+        let _ = std::fs::write(f, h.name());
     }
+    // the old switch is no longer read once hide.txt exists: drop it so it cannot come back on a downgrade
+    if let Some(f) = autohide_file() {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+/// The bar hides when the pointer is away and comes back at the screen edge. Kept for the callers that only need that half.
+pub fn autohide() -> bool {
+    hide().away()
+}
+
+/// The bar hides under a fullscreen app.
+pub fn hides_fullscreen() -> bool {
+    hide().fullscreen()
+}
+
+pub fn set_autohide(on: bool) {
+    set_hide(if on { Hide::Both } else { Hide::Fullscreen });
 }
 
 fn left_file() -> Option<PathBuf> {
@@ -270,35 +341,164 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     r as u32 | (g as u32) << 8 | (b as u32) << 16
 }
 
-/// In the order of `ALL`. Neutral, low-contrast surfaces and one restrained accent (the look of macOS / modern fintech apps).
+/// Format a COLORREF (0x00BBGGRR) as `#RRGGBB`.
+pub fn hex(c: u32) -> String {
+    format!("#{:02X}{:02X}{:02X}", c & 255, (c >> 8) & 255, (c >> 16) & 255)
+}
+
+/// In the order of `ALL`. Soft minimalist, low-saturation surfaces and restrained accents.
 pub const PALS: [Pal; 8] = [
-    // normal: graphite with the Apple system blue
-    Pal { bg: rgb(22, 22, 24), line: rgb(46, 46, 50), hover: rgb(36, 36, 40), active: rgb(44, 44, 49), accent: rgb(10, 132, 255), text: rgb(245, 245, 247), dim: rgb(142, 142, 147) },
+    // normal: soft warm slate with muted mist-blue accent
+    Pal { bg: rgb(25, 27, 31), line: rgb(50, 54, 62), hover: rgb(36, 39, 45), active: rgb(45, 49, 57), accent: rgb(110, 162, 224), text: rgb(238, 240, 244), dim: rgb(146, 152, 164) },
     // terminal: green on black
     Pal { bg: rgb(8, 11, 9), line: rgb(30, 48, 35), hover: rgb(16, 28, 20), active: rgb(22, 38, 27), accent: rgb(74, 222, 128), text: rgb(204, 232, 212), dim: rgb(98, 132, 108) },
-    // dock: midnight ink with indigo
-    Pal { bg: rgb(17, 18, 25), line: rgb(40, 42, 56), hover: rgb(29, 31, 42), active: rgb(37, 40, 54), accent: rgb(124, 134, 255), text: rgb(240, 241, 246), dim: rgb(138, 142, 160) },
-    // tiling: dark with amber
-    Pal { bg: rgb(16, 17, 20), line: rgb(38, 40, 46), hover: rgb(27, 29, 34), active: rgb(35, 37, 43), accent: rgb(245, 182, 82), text: rgb(224, 226, 231), dim: rgb(120, 125, 138) },
-    // white road: warm ivory with gold
-    Pal { bg: rgb(247, 245, 240), line: rgb(226, 220, 207), hover: rgb(238, 233, 222), active: rgb(232, 225, 210), accent: rgb(176, 134, 52), text: rgb(28, 26, 22), dim: rgb(124, 117, 104) },
-    // ruby: deep garnet surfaces, a bright ruby accent, warm rose-white text
-    Pal { bg: rgb(26, 7, 13), line: rgb(72, 22, 36), hover: rgb(46, 13, 24), active: rgb(60, 17, 31), accent: rgb(232, 52, 84), text: rgb(252, 238, 241), dim: rgb(178, 126, 139) },
+    // dock: soft midnight ink with muted periwinkle
+    Pal { bg: rgb(21, 23, 30), line: rgb(44, 48, 62), hover: rgb(32, 35, 46), active: rgb(41, 44, 58), accent: rgb(138, 148, 234), text: rgb(238, 240, 246), dim: rgb(142, 147, 166) },
+    // tiling: soft charcoal with warm honey amber
+    Pal { bg: rgb(22, 23, 27), line: rgb(44, 47, 54), hover: rgb(32, 34, 40), active: rgb(41, 44, 51), accent: rgb(232, 178, 92), text: rgb(230, 232, 237), dim: rgb(134, 139, 152) },
+    // white road: warm ivory with muted gold
+    Pal { bg: rgb(247, 245, 240), line: rgb(226, 220, 209), hover: rgb(239, 235, 226), active: rgb(232, 226, 214), accent: rgb(176, 138, 66), text: rgb(36, 34, 30), dim: rgb(126, 120, 108) },
+    // ruby: soft deep garnet surfaces, muted rose-ruby accent, warm ivory-rose text
+    Pal { bg: rgb(29, 13, 19), line: rgb(72, 32, 46), hover: rgb(48, 20, 31), active: rgb(61, 26, 40), accent: rgb(222, 92, 116), text: rgb(248, 238, 241), dim: rgb(178, 136, 148) },
     // win98: button-face grey, navy title colour
     Pal { bg: rgb(192, 192, 192), line: rgb(128, 128, 128), hover: rgb(212, 208, 200), active: rgb(160, 160, 160), accent: rgb(0, 0, 128), text: rgb(0, 0, 0), dim: rgb(64, 64, 64) },
     // win7: Aero glass blue
     Pal { bg: rgb(31, 58, 96), line: rgb(72, 108, 154), hover: rgb(58, 92, 138), active: rgb(74, 112, 160), accent: rgb(120, 190, 255), text: rgb(255, 255, 255), dim: rgb(176, 198, 226) },
 ];
 
-/// Status colours shared by every style (Apple's dark-mode system green, yellow, red).
-pub const GOOD: u32 = rgb(48, 209, 88);
-pub const WARN: u32 = rgb(255, 214, 10);
-pub const BAD: u32 = rgb(255, 69, 58);
+/// Which lightness the UI uses, whatever the style's own palette is (#458: there was no way to get a light look
+/// without switching to a whole other style).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    /// The style's own palette (the default, as before).
+    Theme,
+    /// Always light surfaces.
+    Light,
+    /// Always dark surfaces.
+    Dark,
+    /// Follows the Windows setting (AppsUseLightTheme).
+    System,
+    /// Light between sunrise and sunset, dark at night (06:30–18:30 local time).
+    Sun,
+}
+
+impl Mode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Theme => "theme",
+            Mode::Light => "light",
+            Mode::Dark => "dark",
+            Mode::System => "system",
+            Mode::Sun => "sun",
+        }
+    }
+    /// Unknown or empty text is `Theme`: the style decides, as before.
+    pub fn parse(s: &str) -> Mode {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "light" => Mode::Light,
+            "dark" => Mode::Dark,
+            "system" => Mode::System,
+            "sun" => Mode::Sun,
+            _ => Mode::Theme,
+        }
+    }
+}
+
+fn mode_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("mode.txt"))
+}
+
+static MODE: AtomicU8 = AtomicU8::new(u8::MAX); // MAX = not read yet
+static MODE_AT: AtomicU64 = AtomicU64::new(0);
+
+/// The chosen mode (%ProgramData%\WinRust\mode.txt). Re-read once a second.
+pub fn mode() -> Mode {
+    if now_ms().saturating_sub(MODE_AT.load(Relaxed)) > 1000 {
+        let m = mode_file().and_then(|f| std::fs::read_to_string(f).ok()).map_or(Mode::Theme, |s| Mode::parse(&s));
+        MODE.store(m as u8, Relaxed);
+        MODE_AT.store(now_ms(), Relaxed);
+    }
+    match MODE.load(Relaxed) {
+        1 => Mode::Light,
+        2 => Mode::Dark,
+        3 => Mode::System,
+        4 => Mode::Sun,
+        _ => Mode::Theme,
+    }
+}
+
+pub fn set_mode(m: Mode) {
+    MODE.store(m as u8, Relaxed);
+    MODE_AT.store(now_ms(), Relaxed);
+    if let Some(f) = mode_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, m.name());
+    }
+    unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
+}
+
+/// Windows' own light/dark choice: HKCU\...\Themes\Personalize\AppsUseLightTheme (1 = light). False when it cannot be read.
+fn system_light() -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, RRF_RT_REG_DWORD, RegCloseKey, RegGetValueW, RegOpenKeyExW};
+    let subkey: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\0".encode_utf16().collect();
+    let name: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
+    unsafe {
+        let mut h = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_QUERY_VALUE, &mut h) != 0 {
+            return false;
+        }
+        let (mut v, mut len) = (0u32, 4u32);
+        let ok = RegGetValueW(HKEY_CURRENT_USER, subkey.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&mut v as *mut u32).cast(), &mut len) == 0;
+        RegCloseKey(h);
+        ok && v != 0
+    }
+}
+
+/// Does the app use light surfaces right now? `Theme` keeps the style's own look, `System` follows Windows, `Sun` the clock.
+pub fn light() -> bool {
+    match mode() {
+        Mode::Light => true,
+        Mode::Dark => false,
+        Mode::System => system_light(),
+        Mode::Sun => {
+            use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+            let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
+            unsafe { GetLocalTime(&mut t) };
+            (6 * 60 + 30..18 * 60 + 30).contains(&(t.wHour as i32 * 60 + t.wMinute as i32))
+        }
+        Mode::Theme => style().light(),
+    }
+}
+
+/// The style's palette turned into a light or a dark one, keeping its accent. Leaked once per (style, lightness).
+fn converted(base: &'static Pal, to_light: bool) -> &'static Pal {
+    static CACHE: std::sync::Mutex<Vec<(usize, bool, &'static Pal)>> = std::sync::Mutex::new(Vec::new());
+    let key = base as *const Pal as usize;
+    let mut v = CACHE.lock().unwrap();
+    if let Some(e) = v.iter().find(|e| e.0 == key && e.1 == to_light) {
+        return e.2;
+    }
+    let (bg, text) = if to_light { (rgb(246, 245, 241), rgb(36, 38, 43)) } else { (rgb(25, 27, 31), rgb(238, 240, 244)) };
+    // an accent tuned for dark surfaces is too pale on a light one (and the other way round): pull it toward the text
+    // colour until it reads on the new background
+    let lum = |c: u32| ((c & 255) as f32 * 0.299 + ((c >> 8) & 255) as f32 * 0.587 + ((c >> 16) & 255) as f32 * 0.114) / 255.0;
+    let accent = if (lum(base.accent) > 0.58) == to_light { mix(base.accent, text, 0.30) } else { base.accent };
+    let p: &'static Pal = Box::leak(Box::new(Pal { bg, line: mix(bg, text, if to_light { 0.10 } else { 0.11 }), hover: mix(bg, text, if to_light { 0.045 } else { 0.055 }), active: mix(bg, text, if to_light { 0.09 } else { 0.10 }), accent, text, dim: mix(bg, text, 0.52) }));
+    v.push((key, to_light, p));
+    p
+}
+
+/// Status colours shared by every style (soft, low-glare sage green, honey amber, coral rose).
+pub const GOOD: u32 = rgb(72, 188, 126);
+pub const WARN: u32 = rgb(232, 178, 72);
+pub const BAD: u32 = rgb(228, 96, 94);
 
 pub fn pal() -> &'static Pal {
-    let base = &PALS[ALL.iter().position(|&s| s == style()).unwrap_or(0)];
+    let own = &PALS[ALL.iter().position(|&s| s == style()).unwrap_or(0)];
+    // a mode that contradicts the style's own lightness gets the style's accent on light / dark surfaces instead
+    let base = if light() == style().light() { own } else { converted(own, light()) };
     let Some(o) = custom_colors() else { return base };
-    // one leaked copy per (style, overrides): a handful at most, and pal() has to hand out a reference
+    // one leaked copy per (base palette, overrides): a handful at most, and pal() has to hand out a reference
     static CACHE: std::sync::Mutex<Vec<(usize, [u32; 7], &'static Pal)>> = std::sync::Mutex::new(Vec::new());
     let key = base as *const Pal as usize;
     let mut v = CACHE.lock().unwrap();
@@ -400,10 +600,10 @@ fn opacity_file() -> Option<PathBuf> {
 static OPACITY: AtomicU8 = AtomicU8::new(100);
 static OPACITY_AT: AtomicU64 = AtomicU64::new(0);
 
-/// How opaque the topbar is, percent (30..=100). Re-read once a second.
+/// How opaque the topbar is, percent (0..=100). Re-read once a second.
 pub fn bar_opacity() -> u8 {
     if now_ms().saturating_sub(OPACITY_AT.load(Relaxed)) > 1000 {
-        let v = opacity_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| s.trim().parse::<u8>().ok()).map_or(100, |v| v.clamp(30, 100));
+        let v = opacity_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| s.trim().parse::<u8>().ok()).map_or(100, |v| v.clamp(0, 100));
         OPACITY.store(v, Relaxed);
         OPACITY_AT.store(now_ms(), Relaxed);
     }
@@ -411,12 +611,38 @@ pub fn bar_opacity() -> u8 {
 }
 
 pub fn set_bar_opacity(v: u8) {
-    let v = v.clamp(30, 100);
+    let v = v.clamp(0, 100);
     OPACITY.store(v, Relaxed);
     OPACITY_AT.store(now_ms(), Relaxed);
     if let Some(f) = opacity_file() {
         let _ = std::fs::create_dir_all(f.parent().unwrap());
         let _ = std::fs::write(f, v.to_string());
+    }
+}
+
+fn glass_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("bar-glass.txt"))
+}
+
+static GLASS: AtomicU8 = AtomicU8::new(1); // 1 = Liquid Glass frosted blur on when opacity < 100
+static GLASS_AT: AtomicU64 = AtomicU64::new(0);
+
+/// macOS-style Liquid Glass frosted blur behind the translucent taskbar (on by default when opacity < 100).
+pub fn bar_glass() -> bool {
+    if now_ms().saturating_sub(GLASS_AT.load(Relaxed)) > 1000 {
+        let on = glass_file().and_then(|f| std::fs::read_to_string(f).ok()).map_or(true, |s| s.trim() != "0");
+        GLASS.store(on as u8, Relaxed);
+        GLASS_AT.store(now_ms(), Relaxed);
+    }
+    GLASS.load(Relaxed) != 0
+}
+
+pub fn set_bar_glass(on: bool) {
+    GLASS.store(on as u8, Relaxed);
+    GLASS_AT.store(now_ms(), Relaxed);
+    if let Some(f) = glass_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, if on { "1" } else { "0" });
     }
 }
 
@@ -431,14 +657,14 @@ pub struct Theme {
 }
 
 impl Theme {
-    fn line(&self) -> String {
+    pub fn line(&self) -> String {
         format!("{}\t{}\t{}\t{}", self.name.replace(['\t', '\r', '\n'], " "), self.style.name(), self.opacity, colors_text(&self.colors, ";"))
     }
-    fn parse(l: &str) -> Option<Theme> {
+    pub fn parse(l: &str) -> Option<Theme> {
         let mut f = l.trim_end_matches('\r').splitn(4, '\t');
         let name = f.next().filter(|n| !n.trim().is_empty())?.to_string();
         let style = Style::parse(f.next()?);
-        let opacity = f.next()?.trim().parse::<u8>().ok()?.clamp(30, 100);
+        let opacity = f.next()?.trim().parse::<u8>().ok()?.clamp(0, 100);
         Some(Theme { name, style, colors: parse_colors(f.next().unwrap_or("")), opacity })
     }
     /// What is on screen now.
@@ -478,17 +704,26 @@ pub fn reset_all() {
     set_align_left(false);
     set_start_left(false);
     set_alttab_per_monitor(false);
+    set_mode(Mode::Theme);
+    set_bar_glass(true);
     Theme { name: String::new(), style: Style::Normal, colors: [u32::MAX; 7], opacity: 100 }.apply();
 }
 
-/// A raised surface (a card, a tile): pure white on the light style, a step up from the background on the dark ones.
+/// A raised surface (a card, a tile): warm soft white on the light look, a gentle step up from the background on dark ones.
 pub fn card() -> u32 {
-    if style().light() { rgb(255, 255, 255) } else { mix(pal().bg, pal().text, 0.06) }
+    if light() { rgb(255, 255, 254) } else { mix(pal().bg, pal().text, 0.055) }
 }
 
-/// Text and glyphs drawn on an accent fill.
+/// A whisper-soft hairline border around raised cards.
+pub fn card_border() -> u32 {
+    if light() { mix(pal().bg, pal().text, 0.09) } else { mix(pal().bg, pal().text, 0.10) }
+}
+
+/// Text and glyphs drawn on an accent fill (auto-picks high contrast ink from luminance).
 pub fn on_accent() -> u32 {
-    if style().light() || style() == Style::Ruby { rgb(255, 255, 255) } else { pal().bg }
+    let a = pal().accent;
+    let lum = ((a & 255) as f32 * 0.299 + ((a >> 8) & 255) as f32 * 0.587 + ((a >> 16) & 255) as f32 * 0.114) / 255.0;
+    if lum > 0.62 { rgb(24, 26, 30) } else { rgb(255, 255, 255) }
 }
 
 /// `a` moved toward `b` by `t` (0..1), per channel.
@@ -505,7 +740,8 @@ pub fn mix(a: u32, b: u32, t: f32) -> u32 {
 pub unsafe fn backdrop(dc: windows_sys::Win32::Graphics::Gdi::HDC, r: windows_sys::Win32::Foundation::RECT, scale: f32) {
     use windows_sys::Win32::Graphics::GdiPlus::*;
     let ruby = style() == Style::Ruby;
-    if !style().light() && !ruby {
+    // the ivory facets only fit a light surface: a dark mode over White road leaves the plain converted background
+    if (!style().light() || !light()) && !ruby {
         return;
     }
     let mut g: *mut GpGraphics = std::ptr::null_mut();
@@ -582,19 +818,154 @@ fn font_file(name: &str) -> bool {
     std::env::var_os("WINDIR").is_some_and(|w| PathBuf::from(w).join("Fonts").join(name).is_file())
 }
 
-/// The proportional UI font: Windows 11's Segoe UI Variable where it is installed, else Segoe UI.
-pub fn sans_face() -> &'static str {
-    static F: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
-    F.get_or_init(|| if font_file("SegUIVar.ttf") { "Segoe UI Variable Text" } else { "Segoe UI" })
+/// Enables Per-Monitor DPI Awareness V2 so windows stay razor-sharp across multi-monitor DPI setups (falls back to System DPI Aware).
+pub fn enable_per_monitor_dpi() {
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
+        fn GetProcAddress(h: *mut std::ffi::c_void, name: *const u8) -> *const std::ffi::c_void;
+    }
+    unsafe {
+        let u32_name: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+        let m = GetModuleHandleW(u32_name.as_ptr());
+        if !m.is_null() {
+            let p = GetProcAddress(m, b"SetProcessDpiAwarenessContext\0".as_ptr());
+            if !p.is_null() {
+                let f: unsafe extern "system" fn(isize) -> i32 = std::mem::transmute(p);
+                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+                if f(-4) != 0 {
+                    return;
+                }
+            }
+        }
+        windows_sys::Win32::UI::WindowsAndMessaging::SetProcessDPIAware();
+    }
 }
 
-/// The UI font of the current style.
+/// The proportional UI font: uses native crisp CJK UI font ("Microsoft YaHei UI" / "Yu Gothic UI") on Zh/Ja locales,
+/// else Windows 11's Segoe UI Variable Text or Segoe UI.
+pub fn sans_face() -> &'static str {
+    static HAS_YAHEI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static HAS_YUGOTH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static HAS_SEGUI_VAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match crate::lang() {
+        crate::Lang::Zh if *HAS_YAHEI.get_or_init(|| font_file("msyh.ttc")) => "Microsoft YaHei UI",
+        crate::Lang::Ja if *HAS_YUGOTH.get_or_init(|| font_file("YuGothR.ttc")) => "Yu Gothic UI",
+        _ if *HAS_SEGUI_VAR.get_or_init(|| font_file("SegUIVar.ttf")) => "Segoe UI Variable Text",
+        _ => "Segoe UI",
+    }
+}
+
+fn font_name_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("font.txt"))
+}
+
+static FONT_NAME: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static FONT_NAME_AT: AtomicU64 = AtomicU64::new(0);
+
+/// The font family the user picked (%ProgramData%\WinRust\font.txt), None for the style's own. Re-read once a second.
+pub fn custom_font() -> Option<String> {
+    let mut c = FONT_NAME.lock().unwrap();
+    if now_ms().saturating_sub(FONT_NAME_AT.load(Relaxed)) > 1000 {
+        *c = font_name_file().and_then(|f| std::fs::read_to_string(f).ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        FONT_NAME_AT.store(now_ms(), Relaxed);
+    }
+    c.clone()
+}
+
+/// Picks the UI font family (None = back to the style's own) and tells every WinRust window to repaint.
+pub fn set_custom_font(name: Option<&str>) {
+    let name = name.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(f) = font_name_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = match name {
+            Some(n) => std::fs::write(f, n),
+            None => std::fs::remove_file(f),
+        };
+    }
+    *FONT_NAME.lock().unwrap() = name.map(str::to_string);
+    FONT_NAME_AT.store(now_ms(), Relaxed);
+    unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
+}
+
+/// The UI font of the current style, or the one the user picked.
 pub fn ui_face() -> &'static str {
+    if let Some(n) = custom_font() {
+        // leaked once per name: ui_face() hands out a &'static str to every caller
+        static CACHE: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+        let mut v = CACHE.lock().unwrap();
+        if let Some(&s) = v.iter().find(|&&s| s == n.as_str()) {
+            return s;
+        }
+        let s: &'static str = Box::leak(n.into_boxed_str());
+        v.push(s);
+        return s;
+    }
     match style() {
         s if s.mono() => "Consolas",
         Style::Win98 => "Tahoma",
         _ => sans_face(),
     }
+}
+
+fn font_pct_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("font-size.txt"))
+}
+
+static FONT_PCT: AtomicU8 = AtomicU8::new(100);
+static FONT_PCT_AT: AtomicU64 = AtomicU64::new(0);
+
+/// The UI font size in percent of the usual one (70..=150, 100 by default). Re-read once a second.
+pub fn font_pct() -> u8 {
+    if now_ms().saturating_sub(FONT_PCT_AT.load(Relaxed)) > 1000 {
+        let v = font_pct_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| s.trim().parse::<u8>().ok()).map_or(100, |v| v.clamp(70, 150));
+        FONT_PCT.store(v, Relaxed);
+        FONT_PCT_AT.store(now_ms(), Relaxed);
+    }
+    FONT_PCT.load(Relaxed)
+}
+
+pub fn set_font_pct(v: u8) {
+    let v = v.clamp(70, 150);
+    FONT_PCT.store(v, Relaxed);
+    FONT_PCT_AT.store(now_ms(), Relaxed);
+    if let Some(f) = font_pct_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, v.to_string());
+    }
+    unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
+}
+
+/// Every installed font family, sorted, without duplicates (the UI font picker). Read once: the list cannot change
+/// while the programs run, and the settings window asks for it on every paint.
+pub fn installed_fonts() -> &'static [String] {
+    static F: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    F.get_or_init(|| {
+        use windows_sys::Win32::Graphics::Gdi::{DEFAULT_CHARSET, EnumFontFamiliesExW, GetDC, LOGFONTW, ReleaseDC};
+        unsafe extern "system" fn cb(lf: *const LOGFONTW, _: *const windows_sys::Win32::Graphics::Gdi::TEXTMETRICW, _: u32, lp: windows_sys::Win32::Foundation::LPARAM) -> i32 {
+            let v = unsafe { &mut *(lp as *mut Vec<String>) };
+            let face = unsafe { &(*lf).lfFaceName };
+            let n = face.iter().position(|&c| c == 0).unwrap_or(face.len());
+            // a font that starts with @ is the vertical variant of another one
+            if n > 0 && face[0] != b'@' as u16 {
+                let s = String::from_utf16_lossy(&face[..n]);
+                if !v.contains(&s) {
+                    v.push(s);
+                }
+            }
+            1
+        }
+        let mut v: Vec<String> = Vec::new();
+        unsafe {
+            let dc = GetDC(std::ptr::null_mut());
+            if !dc.is_null() {
+                let lf = LOGFONTW { lfCharSet: DEFAULT_CHARSET, ..std::mem::zeroed() };
+                EnumFontFamiliesExW(dc, &lf, Some(cb), &mut v as *mut Vec<String> as isize, 0);
+                ReleaseDC(std::ptr::null_mut(), dc);
+            }
+        }
+        v.sort_by_key(|s| s.to_lowercase());
+        v
+    })
 }
 
 /// The icon font: Segoe Fluent Icons (Windows 11, same code points) or Segoe MDL2 Assets.
@@ -634,7 +1005,8 @@ mod tests {
         let back = Theme::parse(&t.line()).unwrap();
         assert_eq!(back.name, "Ночь тест");
         assert_eq!((back.style, back.colors, back.opacity), (Style::Ruby, c, 70));
-        assert_eq!(Theme::parse("a\tnormal\t5\t").unwrap().opacity, 30);
+        assert_eq!(Theme::parse("a\tnormal\t5\t").unwrap().opacity, 5);
+        assert_eq!(Theme::parse("a\tnormal\t150\t").unwrap().opacity, 100);
         assert!(Theme::parse("").is_none() && Theme::parse("x\tnormal").is_none());
         let mut one = [u32::MAX; 7];
         one[0] = rgb(1, 2, 3);

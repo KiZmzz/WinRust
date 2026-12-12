@@ -277,6 +277,10 @@ const AUTOSTART_GRACE: Duration = Duration::from_secs(90);
 /// about a second apart (up to 4 s between the Run keys and the Startup folder on a Windows 10 PC).
 const AUTOSTART_QUIET: Duration = Duration::from_secs(8);
 
+/// How long the overlay may wait for Explorer's autostart pass before it ends Explorer anyway (#458). Logon is long over
+/// by then, and a program that keeps Explorer's children busy must not keep the old shell for the whole session.
+const OVERDUE: Duration = Duration::from_secs(300);
+
 /// True once Explorer has begun this session's Run keys and Startup folder. The overlay starts at logon (a scheduled task),
 /// before Explorer gets to them: ending Explorer earlier would lose the user's autostart apps. Explorer writes each marker
 /// just before its pass, not after it (StartupHasBeenRun 30 ms before the first Startup folder app), so a marker alone
@@ -388,11 +392,37 @@ fn overlay_watch(replace: bool, desktop: PathBuf, up: impl Fn() -> bool) {
             // both our surfaces must be on screen before the system's one goes away
             stable = if bar_up() && up() { stable + 1 } else { 0 };
             let missing = missing_autostart(&expected, &winrust_common::proc::list());
-            last = last_start(&mut kids, winrust_common::proc::children(&winrust_common::proc::shell_explorers()), last, Instant::now());
-            if stable >= 3 && may_end_explorer(startup_run(), began.elapsed(), missing.is_empty(), untracked, last.elapsed()) {
-                log(&format!("autostart done (markers: {}, after {} s, last start {} s ago, not running: {:?})", startup_run(), began.elapsed().as_secs(), last.elapsed().as_secs(), missing));
+            // Explorer's own COM host (`/factory ... -Embedding`) and folder windows come and go all session long: they are
+            // not the autostart pass, and counting them as "Explorer just started something" kept Explorer alive for ever
+            // (#458: "Explorer is never replaced")
+            let started: Vec<u32> = winrust_common::proc::children(&winrust_common::proc::shell_explorers())
+                .into_iter()
+                .filter(|&p| !winrust_common::proc::exe_name(p).is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe")))
+                .collect();
+            last = last_start(&mut kids, started, last, Instant::now());
+            let (markers, since) = (startup_run(), began.elapsed());
+            // five minutes after the overlay started the autostart pass is over, whatever the log says: never wait for ever
+            let overdue = since >= OVERDUE;
+            if stable >= 3 && (overdue || may_end_explorer(markers, since, missing.is_empty(), untracked, last.elapsed())) {
+                log(&format!(
+                    "autostart done (markers: {markers}, after {} s, last start {} s ago, not running: {:?}{})",
+                    since.as_secs(),
+                    last.elapsed().as_secs(),
+                    missing,
+                    if overdue { ", stopped waiting" } else { "" }
+                ));
                 kill_shell_explorer();
                 killed = true;
+            } else if since.as_secs() % 30 == 0 {
+                // the reason we are still waiting: the one line that explains "Explorer was not replaced" afterwards
+                log(&format!(
+                    "waiting to replace Explorer: bar up: {}, desktop up: {}, markers: {markers}, after {} s, last start {} s ago, not running: {:?}",
+                    bar_up(),
+                    up(),
+                    since.as_secs(),
+                    last.elapsed().as_secs(),
+                    missing
+                ));
             }
         }
         // once Explorer's shell window is really gone (TerminateProcess is asynchronous), also when an earlier rs-shell ended it
@@ -458,6 +488,7 @@ fn main() {
             println!("wallpaper: {:?}", reg::get_text(r"HKCU\Control Panel\Desktop", "WallPaper"));
             autostart().iter().for_each(|c| println!("autostart: {c}"));
             println!("topbar: {} ({})", find_exe("topbar.exe").display(), if find_exe("topbar.exe").exists() { "found" } else { "MISSING" });
+            println!("replace explorer switch: {}", replace_on());
             println!("explorer ran this session's autostart: {}", startup_run());
             0
         }

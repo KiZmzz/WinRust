@@ -34,6 +34,8 @@ mod second; // a bar on every other monitor
 mod notif; // notifications under the calendar
 mod thumbs;
 mod wmi;
+mod audio; // the output devices of the volume row
+use winrust_common::hotkeys; // shared Windows & custom shortcuts (configured in rust-settings)
 use {tray::*, status::*, run::*, shot::*, lang::*, settings::*};
 use windows::{
     Win32::{
@@ -122,6 +124,8 @@ unsafe fn pop_y(h: i32) -> i32 {
 const GOOD: u32 = winrust_common::style::GOOD;
 const BAD: u32 = winrust_common::style::BAD;
 const WARN: u32 = winrust_common::style::WARN;
+const FLASH_ORANGE: u32 = rgb(245, 130, 32); // Windows-style attention flash orange
+const BADGE_RED: u32 = rgb(228, 62, 62); // crisp unread message counter badge red
 const CALLBACK: u32 = WM_APP + 1;
 const WM_MOUSELEAVE: u32 = 0x02A3; // not exported under the enabled features
 const NO_WINDOW: u32 = 0x0800_0000;
@@ -144,7 +148,7 @@ const POW_S: i32 = -16; // Shut down button
 const KEYB: i32 = -17; // touch keyboard button, in the same pill (#195)
 // The right group: the language label, then one pill with the wifi, the volume and (on a laptop) the battery with its
 // percentage. layout() adds these up and paint() draws them at the same offsets, so the group is as wide as it draws.
-const SYS_LANG: i32 = 42; // the language label's slot
+const SYS_LANG: i32 = 36; // the language / IME icon's slot
 const SYS_WIFI: i32 = 32; // the wifi icon's slot
 const SYS_VOL: i32 = 22; // the volume glyph
 const SYS_BAT_W: i32 = 22; // the battery itself
@@ -165,12 +169,15 @@ static BAR: AtomicIsize = AtomicIsize::new(0); // the bar window, for the hook t
 const WIN_NUM: u32 = WM_APP + 15; // posted by the keyboard hook: Win+1..9 (wp 0..8) = the n-th button of the bar
 const WIN_X: u32 = WM_APP + 17; // posted by the keyboard hook: Win+X = our power-user menu (start_menu)
 const TOAST: u32 = WM_APP + 20; // posted by notif::poll: new notifications wait in notif::FRESH
+const HK_CMD: u32 = WM_APP + 21; // posted by kb_hook for customizable Windows shortcuts
+const ICONS_READY: u32 = WM_APP + 22; // posted by background icon loader when exact-size icons finish
 const NEXT_LANG: u32 = WM_APP + 16; // posted by the keyboard hook: Win+Space with no explorer (wp 1 = Shift held: previous layout)
 const TILE_WINDOWS: u32 = WM_APP + 19; // posted by the keyboard hook: Ctrl+Alt+T
 const VOLKEY: u32 = WM_APP + 14; // posted by the keyboard hook: a volume key (wp 0 up, 1 down, 2 mute)
 const WIN_V: u32 = WM_APP + 18; // posted by the keyboard hook: Win+V with no explorer (our clipboard history, #171)
 const SNIP: u32 = WM_APP + 13; // posted by the keyboard hook: PrtSc / Win+Shift+S with no explorer to handle them
 static EXPLORER_UP: AtomicBool = AtomicBool::new(true); // explorer's taskbar exists (it handles PrtSc itself then); refreshed by the bar
+static HK_PAUSED: AtomicBool = AtomicBool::new(false); // paused while rust-settings records a new shortcut
 
 struct Pin {
     lnk: Vec<u16>,
@@ -289,6 +296,10 @@ thread_local! {
     static SHOWN: RefCell<Option<Vec<String>>> = const { RefCell::new(None) }; // tray icons kept on the bar (by exe); None = none: every tray icon lives in the chevron flyout
     static TRAYFLY: Cell<HWND> = const { Cell::new(null_mut()) };
     static TF_ANIM: Cell<(u64, i32, i32)> = const { Cell::new((0, 0, 0)) }; // tray flyout: when it opened, its final x, y
+    static TF_PIN_PID: Cell<u32> = const { Cell::new(0) }; // tray app PID whose context menu is open from TRAYFLY
+    static TF_PIN_AT: Cell<u64> = const { Cell::new(0) };
+    static TIP_TOAST: Cell<Option<HWND>> = const { Cell::new(None) }; // Some(target_hwnd_or_null) when TIPWND is showing a notification toast
+    static FLASH_TOASTED: RefCell<HashMap<usize, u64>> = RefCell::new(HashMap::new());
     static FHOT: Cell<i32> = const { Cell::new(-1) };
     static HOT: Cell<i32> = const { Cell::new(NONE) };
     static ORDER: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) }; // unpinned windows in the order their buttons were added
@@ -325,6 +336,10 @@ fn sc(v: i32) -> i32 {
 /// Taskbar symbols use the chosen size; slots and hit targets stay unchanged.
 fn icon_sc(v: i32) -> i32 {
     sc((v as f32 * i18n::style::icon_size() as f32 / 100.0).round() as i32).max(1)
+}
+/// The text size every WinRust window uses, in percent (the "Text" row of the settings).
+pub(crate) fn font_pct() -> i32 {
+    i18n::style::font_pct() as i32
 }
 fn bar_h() -> i32 {
     let d = [-6, 0, 8][i18n::style::bar_size() as usize % 3]; // small / normal / large
@@ -378,10 +393,15 @@ fn fly_size() -> (usize, i32, i32) {
 unsafe fn fly_toggle() {
     let w = TRAYFLY.get();
     if IsWindowVisible(w) != 0 {
+        TF_PIN_PID.set(0);
+        KillTimer(w, 2);
         ShowWindow(w, SW_HIDE);
         InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0); // the bar's chevron turns with it
         return;
     }
+    tray::clear_hidden_alert();
+    TF_PIN_PID.set(0);
+    KillTimer(w, 2);
     let (_, fw, fh) = fly_size();
     FHOT.set(-1);
     let scr = GetSystemMetrics(SM_CXSCREEN);
@@ -486,17 +506,71 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 if msg == WM_MBUTTONDOWN {
                     toggle_shown(&key);
                     InvalidateRect(hwnd, null(), 0);
+                } else if msg == WM_RBUTTONDOWN {
+                    // Keep the hidden-tray flyout open while the tray app's own context menu is active
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(t.0, &mut pid);
+                    TF_PIN_PID.set(pid.max(1));
+                    TF_PIN_AT.set(now_ms());
+                    SetTimer(hwnd, 2, 150, None);
+                    tray_click(t, false);
                 } else {
+                    TF_PIN_PID.set(0);
+                    KillTimer(hwnd, 2);
                     ShowWindow(hwnd, SW_HIDE);
                     InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0); // the bar's chevron turns with it
-                    tray_click(t, msg == WM_LBUTTONDOWN);
+                    tray_click(t, true);
                 }
             }
             0
         }
         WM_ACTIVATE if wp & 0xffff == 0 => {
+            let pin = TF_PIN_PID.get();
+            if pin != 0 {
+                let target = lp as HWND;
+                let mut tpid = 0u32;
+                if !target.is_null() {
+                    GetWindowThreadProcessId(target, &mut tpid);
+                }
+                let menu_up = IsWindowVisible(FindWindowW(wide("#32768").as_ptr(), null())) != 0;
+                if now_ms().saturating_sub(TF_PIN_AT.get()) < 750 || menu_up || tpid == pin {
+                    return 0; // tray app's context menu took focus: keep flyout visible underneath
+                }
+                TF_PIN_PID.set(0);
+                KillTimer(hwnd, 2);
+            }
             ShowWindow(hwnd, SW_HIDE);
             InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0); // the bar's chevron turns with it
+            0
+        }
+        WM_TIMER if wp == 2 => {
+            let pin = TF_PIN_PID.get();
+            if pin == 0 || IsWindowVisible(hwnd) == 0 {
+                KillTimer(hwnd, 2);
+                return 0;
+            }
+            if now_ms().saturating_sub(TF_PIN_AT.get()) < 750 {
+                return 0; // give Tauri/Electron/Win32 tray apps time to open their menu
+            }
+            let fg = GetForegroundWindow();
+            if fg == hwnd {
+                // Menu closed and focus returned to TRAYFLY: keep it open and restore normal dismiss-on-blur
+                TF_PIN_PID.set(0);
+                KillTimer(hwnd, 2);
+                return 0;
+            }
+            let menu_up = IsWindowVisible(FindWindowW(wide("#32768").as_ptr(), null())) != 0;
+            let mut fg_pid = 0u32;
+            if !fg.is_null() {
+                GetWindowThreadProcessId(fg, &mut fg_pid);
+            }
+            let is_app_popup = fg_pid == pin && !fg.is_null() && (GetWindowLongW(fg, GWL_STYLE) as u32 & WS_CAPTION) != WS_CAPTION;
+            if !menu_up && !is_app_popup {
+                TF_PIN_PID.set(0);
+                KillTimer(hwnd, 2);
+                ShowWindow(hwnd, SW_HIDE);
+                InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0);
+            }
             0
         }
         WM_TIMER => {
@@ -517,27 +591,69 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 // ---------- tray tooltip: a small popup under the icon after the mouse rests on it ----------
 
 unsafe fn tip_font() -> HFONT {
-    CreateFontW(-sc(12), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(ui_face()).as_ptr())
+    CreateFontW(-sc(12 * i18n::style::font_pct() as i32 / 100), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(ui_face()).as_ptr())
 }
 
 unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg != WM_PAINT {
-        return DefWindowProcW(hwnd, msg, wp, lp);
+    match msg {
+        WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
+        WM_LBUTTONUP => {
+            if let Some(target) = TIP_TOAST.take() {
+                let bar = BAR.load(Relaxed) as HWND;
+                hide_tip(bar);
+                if !target.is_null() && IsWindow(target) != 0 {
+                    bring(target);
+                } else {
+                    fly::toggle_click(fly::Kind::Cal);
+                }
+            }
+            return 0;
+        }
+        WM_PAINT => {}
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     let mut ps: PAINTSTRUCT = zeroed();
     let dc = BeginPaint(hwnd, &mut ps);
     let mut r: RECT = zeroed();
     GetClientRect(hwnd, &mut r);
-    fill(dc, r, pal().line, sc(8));
-    fill(dc, RECT { left: 1, top: 1, right: r.right - 1, bottom: r.bottom - 1 }, pal().bg, sc(8));
-    let f = tip_font();
-    let of = SelectObject(dc, f);
-    SetBkMode(dc, TRANSPARENT as i32);
-    SetTextColor(dc, pal().text);
-    let mut tr = RECT { left: sc(8), top: sc(5), right: r.right - sc(8), bottom: r.bottom - sc(5) };
-    TIP.with_borrow(|s| DrawTextW(dc, wide(s).as_ptr(), -1, &mut tr, DT_LEFT | DT_NOPREFIX | DT_WORDBREAK));
-    SelectObject(dc, of);
-    DeleteObject(f);
+    let toast = TIP_TOAST.get().is_some();
+    let rad = if toast { sc(12) } else { sc(8) };
+    fill(dc, r, pal().line, rad);
+    fill(dc, RECT { left: 1, top: 1, right: r.right - 1, bottom: r.bottom - 1 }, pal().bg, rad);
+    if toast {
+        // Left accent stripe for incoming message notification cards
+        fill(dc, RECT { left: sc(6), top: sc(8), right: sc(9), bottom: r.bottom - sc(8) }, pal().accent, sc(3));
+        let f_title = CreateFontW(-sc(12 * i18n::style::font_pct() as i32 / 100), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, wide(ui_face()).as_ptr());
+        let f_body = tip_font();
+        let of = SelectObject(dc, f_title);
+        SetBkMode(dc, TRANSPARENT as i32);
+        TIP.with_borrow(|s| {
+            let mut lines = s.splitn(2, '\n');
+            let head = lines.next().unwrap_or("");
+            let body = lines.next().unwrap_or("");
+            SetTextColor(dc, pal().text);
+            let mut tr = RECT { left: sc(16), top: sc(8), right: r.right - sc(12), bottom: sc(26) };
+            DrawTextW(dc, wide(head).as_ptr(), -1, &mut tr, DT_LEFT | DT_NOPREFIX | DT_SINGLELINE | DT_END_ELLIPSIS);
+            if !body.is_empty() {
+                SelectObject(dc, f_body);
+                SetTextColor(dc, pal().dim);
+                let mut br = RECT { left: sc(16), top: sc(27), right: r.right - sc(12), bottom: r.bottom - sc(8) };
+                DrawTextW(dc, wide(body).as_ptr(), -1, &mut br, DT_LEFT | DT_NOPREFIX | DT_WORDBREAK);
+            }
+        });
+        SelectObject(dc, of);
+        DeleteObject(f_title);
+        DeleteObject(f_body);
+    } else {
+        let f = tip_font();
+        let of = SelectObject(dc, f);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, pal().text);
+        let mut tr = RECT { left: sc(8), top: sc(5), right: r.right - sc(8), bottom: r.bottom - sc(5) };
+        TIP.with_borrow(|s| DrawTextW(dc, wide(s).as_ptr(), -1, &mut tr, DT_LEFT | DT_NOPREFIX | DT_WORDBREAK));
+        SelectObject(dc, of);
+        DeleteObject(f);
+    }
     EndPaint(hwnd, &ps);
     0
 }
@@ -561,7 +677,7 @@ unsafe fn tip_text(h: i32) -> String {
             let n = GetDateFormatW(0x0400, 2, &t, null(), b.as_mut_ptr(), 80).max(1) as usize - 1; // DATE_LONGDATE
             String::from_utf16_lossy(&b[..n])
         }
-        LANG => tf!("Язык ввода: {}", "Input language: {}", ja: "入力言語: {}", pt: "Idioma de entrada: {}", zh: "输入语言：{}", layout_names(layouts().1).0),
+        LANG => tf!("Язык ввода: {}", "Input language: {}", ja: "入力言語: {}", pt: "Idioma de entrada: {}", zh: "输入法：{}", lang_tooltip()),
         WIFI_I => match net() {
             Link::Wifi(q) => tf!("Wi‑Fi · сигнал {q}%", "Wi‑Fi · signal {q}%", ja: "Wi‑Fi · 信号 {q}%", pt: "Wi‑Fi · sinal {q}%", zh: "Wi‑Fi · 信号 {q}%"),
             Link::NoInternet(_) => t!("Wi‑Fi подключён, но интернета нет", "Wi‑Fi connected, no internet", ja: "Wi‑Fi 接続済み、インターネットなし", pt: "Wi‑Fi conectado, sem internet", zh: "Wi‑Fi 已连接，无 Internet").into(),
@@ -602,28 +718,40 @@ fn vol_tip() -> String {
 
 /// Shows `s` in a small rounded popup above the bar, centered on screen x `cx`.
 unsafe fn show_tip(s: String, cx: i32) {
+    TIP_TOAST.set(None);
+    show_popup(s, cx, false);
+}
+
+/// Shows an incoming message toast card above the clock; clicking opens the target window or notification center.
+unsafe fn show_toast(s: String, cx: i32, target: HWND) {
+    TIP_TOAST.set(Some(target));
+    show_popup(s, cx, true);
+}
+
+unsafe fn show_popup(s: String, cx: i32, toast: bool) {
     let tw = TIPWND.get();
     if s.is_empty() || tw.is_null() {
         return;
     }
     let (dc, f) = (GetDC(tw), tip_font());
     let of = SelectObject(dc, f);
-    let mut r = RECT { left: 0, top: 0, right: sc(280), bottom: 0 };
+    let max_w = if toast { sc(300) } else { sc(280) };
+    let mut r = RECT { left: 0, top: 0, right: max_w, bottom: 0 };
     DrawTextW(dc, wide(&s).as_ptr(), -1, &mut r, DT_CALCRECT | DT_NOPREFIX | DT_WORDBREAK);
     SelectObject(dc, of);
     DeleteObject(f);
     ReleaseDC(tw, dc);
-    let (w, h) = (r.right + sc(16), r.bottom + sc(10));
+    let (w, h) = if toast { ((r.right + sc(28)).max(sc(200)), (r.bottom + sc(20)).max(sc(48))) } else { (r.right + sc(16), r.bottom + sc(10)) };
     TIP.set(s);
-    SetWindowRgn(tw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(8), rr(8)), 1);
+    SetWindowRgn(tw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(if toast { 12 } else { 8 }), rr(if toast { 12 } else { 8 })), 1);
     if vert() {
         let y = (cx - h / 2).min(GetSystemMetrics(SM_CYSCREEN) - h - sc(4)).max(sc(4));
         SetWindowPos(tw, HWND_TOPMOST, side_x(w), y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         InvalidateRect(tw, null(), 1);
         return;
     }
-    let x = (cx - w / 2).min(GetSystemMetrics(SM_CXSCREEN) - w - sc(4)).max(sc(4));
-    SetWindowPos(tw, HWND_TOPMOST, x, if at_top() { bar_h() - bar_off() + sc(6) } else { bar_top() + bar_off() - h - sc(6) }, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    let x = (cx - w / 2).min(GetSystemMetrics(SM_CXSCREEN) - w - sc(8)).max(sc(8));
+    SetWindowPos(tw, HWND_TOPMOST, x, if at_top() { bar_h() - bar_off() + sc(8) } else { bar_top() + bar_off() - h - sc(8) }, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(tw, null(), 1);
 }
 
@@ -816,6 +944,8 @@ unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 unsafe fn hide_tip(bar: HWND) {
     KillTimer(bar, 2);
+    KillTimer(bar, 6);
+    TIP_TOAST.set(None);
     ShowWindow(TIPWND.get(), SW_HIDE);
 }
 
@@ -963,13 +1093,17 @@ unsafe fn set_work_area(mut want: RECT) {
     }
 }
 
-/// Explorer and display changes can reset the work area after the bar has already claimed its edge.
+/// Explorer and display changes can reset the work area on the primary or secondary monitors after the bar claimed its edge.
 unsafe fn work_area_drifted() -> bool {
     let want = BAR_WORK.get();
-    if want.0 < 0 { return false; }
-    let mut current: RECT = zeroed();
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut current as *mut _ as *mut _, 0) != 0
-        && (current.left, current.top, current.right, current.bottom) != want
+    let primary = if want.0 < 0 {
+        false
+    } else {
+        let mut current: RECT = zeroed();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut current as *mut _ as *mut _, 0) != 0
+            && (current.left, current.top, current.right, current.bottom) != want
+    };
+    primary || second::work_area_drifted()
 }
 
 /// Explorer can insist on its own work area and answer every correction with another change: maximized windows then
@@ -1172,26 +1306,26 @@ unsafe fn lnk_target(lnk: &[u16]) -> String {
 
 /// The target's own icon: SHGetFileInfo on the .lnk adds the shortcut arrow, so that is only the fallback.
 unsafe fn lnk_icon(lnk: &[u16], target: &str) -> HICON {
-    let ic = item_icon(&resolve_cmd(&wstr_of(lnk)), icon_px());
+    let px = icon_px();
+    let ckey = format!("lnk:{}", wstr_of(lnk).to_lowercase());
+    if let Some(ic) = EXE_ICONS.with_borrow(|m| m.get(&(ckey.clone(), px)).copied()) {
+        if !ic.is_null() {
+            return ic;
+        }
+    }
+    let ic = lnk_icon_at(lnk, target, px);
     if !ic.is_null() {
-        return ic;
+        EXE_ICONS.with_borrow_mut(|m| {
+            m.insert((ckey, px), ic);
+        });
     }
-    let mut icon: HICON = null_mut();
-    if !target.is_empty() {
-        ExtractIconExW(wide(target).as_ptr(), 0, null_mut(), &mut icon, 1);
-    }
-    if icon.is_null() {
-        let mut sfi: SHFILEINFOW = zeroed();
-        SHGetFileInfoW(lnk.as_ptr(), 0, &mut sfi, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_SMALLICON);
-        icon = sfi.hIcon;
-    }
-    icon
+    ic
 }
 
 /// Size app icons are drawn at. Icons are loaded at exactly this size:
 /// a 32 px icon stretched by DrawIconEx comes out jagged.
 fn icon_px() -> i32 {
-    icon_sc(24)
+    icon_px_at(i18n::style::icon_size())
 }
 
 /// Icon of a file, shortcut (its target's icon, no arrow) or shell item ("shell:AppsFolder\<app id>") rendered by the
@@ -1214,25 +1348,255 @@ unsafe fn item_icon(path: &str, px: i32) -> HICON {
 }
 
 thread_local! {
-    static EXE_ICONS: RefCell<HashMap<String, HICON>> = RefCell::new(HashMap::new()); // crisp icons of running apps, by exe
+    // Crisp shell icons cached by (path_or_aumid_lower, px) so switching icon sizes hits RAM instantly
+    static EXE_ICONS: RefCell<HashMap<(String, i32), HICON>> = RefCell::new(HashMap::new());
 }
 
-/// Recreate cached app icons after the size changes so they remain crisp.
+static ICON_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static ICON_DONE: Mutex<Vec<(i32, Vec<(String, isize)>)>> = Mutex::new(Vec::new()); // (px, [(cache_key, HICON)])
+static PREFETCH: AtomicBool = AtomicBool::new(false); // the background "every size" pass is running
+static ICON_TRIED: Mutex<Vec<(String, i32)>> = Mutex::new(Vec::new()); // (key, px) the shell had no icon for: not asked again
+
+/// Every icon size the settings offer ("Icons": 50…100 %). The background pass fills the cache for all of them, so
+/// picking another size is a cache hit instead of a fresh shell extraction per icon (#458).
+const ICON_SIZES: [u8; 6] = [50, 60, 70, 80, 90, 100];
+
+/// The size app icons are drawn at when the setting is `pct` %.
+fn icon_px_at(pct: u8) -> i32 {
+    sc((24.0 * pct as f32 / 100.0).round() as i32).max(1)
+}
+
+/// Fills the icon cache for every size the settings offer, in the background. `reload_icons` then finds everything
+/// it needs already extracted and swaps the icons at once, instead of the bar repainting while the shell renders them.
+unsafe fn prefetch_icons() {
+    if PREFETCH.swap(true, Relaxed) {
+        return; // one pass at a time
+    }
+    let pins: Vec<(String, String, String)> = PINS.with_borrow(|p| p.iter().map(|x| (format!("lnk:{}", wstr_of(&x.lnk).to_lowercase()), wstr_of(&x.lnk), x.target.clone())).collect());
+    let exes: Vec<String> = BTNS
+        .with_borrow(|b| b.iter().skip(1).filter(|b| b.pin.is_none()).filter_map(|b| b.wins.first().map(|&w| exe_of(w))).filter(|e| !e.is_empty() && !is_host(e)).collect());
+    // (px, cache key, is a .lnk, lnk path, target)
+    let jobs: Vec<(i32, String, bool, String, String)> = {
+        let mut tried = ICON_TRIED.lock().unwrap();
+        if tried.len() > 2048 {
+            tried.clear(); // a broken pin list once: ask again rather than grow for ever
+        }
+        let mut jobs: Vec<(i32, String, bool, String, String)> = Vec::new();
+        for v in ICON_SIZES {
+            let px = icon_px_at(v);
+            EXE_ICONS.with_borrow(|m| {
+                for (ckey, lnk, target) in &pins {
+                    if !m.contains_key(&(ckey.clone(), px)) && !tried.contains(&(ckey.clone(), px)) {
+                        jobs.push((px, ckey.clone(), true, lnk.clone(), target.clone()));
+                    }
+                }
+                for exe in &exes {
+                    if !m.contains_key(&(exe.clone(), px)) && !tried.contains(&(exe.clone(), px)) {
+                        jobs.push((px, exe.clone(), false, String::new(), String::new()));
+                    }
+                }
+            });
+        }
+        jobs
+    };
+    if jobs.is_empty() {
+        PREFETCH.store(false, Relaxed);
+        return;
+    }
+    thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let mut cur = i32::MIN;
+        let mut batch: Vec<(String, isize)> = Vec::new();
+        let mut failed: Vec<(String, i32)> = Vec::new();
+        for (px, key, is_lnk, lnk, target) in jobs {
+            if px != cur {
+                if !batch.is_empty() {
+                    ICON_DONE.lock().unwrap().push((cur, std::mem::take(&mut batch)));
+                    let bar = BAR.load(Relaxed) as HWND;
+                    if !bar.is_null() {
+                        PostMessageW(bar, ICONS_READY, 0, 0);
+                    }
+                }
+                cur = px;
+            }
+            let ic = if is_lnk { lnk_icon_at(&wide(&lnk), &target, px) } else { item_icon(&key, px) };
+            if !ic.is_null() {
+                batch.push((key, ic as isize));
+            } else {
+                failed.push((key, px)); // only a real miss is remembered: the shell may still be starting up
+            }
+        }
+        if !batch.is_empty() {
+            ICON_DONE.lock().unwrap().push((cur, batch));
+            let bar = BAR.load(Relaxed) as HWND;
+            if !bar.is_null() {
+                PostMessageW(bar, ICONS_READY, 0, 0);
+            }
+        }
+        ICON_TRIED.lock().unwrap().extend(failed);
+        PREFETCH.store(false, Relaxed);
+    });
+}
+
+/// Non-blocking icon reload after icon size changes:
+/// 1) Immediately swaps any icons already cached at `target_px` (0 ms).
+/// 2) Extracts any missing exact-size shell icons in a background thread so UI never freezes.
 unsafe fn reload_icons() {
+    let px = icon_px();
+    let epoch = ICON_GEN.fetch_add(1, Relaxed).wrapping_add(1);
+    let mut missing_pins: Vec<(String, String, String)> = Vec::new(); // (cache_key, lnk, target)
+    let mut missing_exes: Vec<String> = Vec::new();
+
+    // Fast path: swap any already-cached icons at `px` immediately
     PINS.with_borrow_mut(|pins| {
         for pin in pins.iter_mut() {
-            let icon = lnk_icon(&pin.lnk, &pin.target);
-            if !pin.icon.is_null() { DestroyIcon(pin.icon); }
-            pin.icon = icon;
+            let lnk_s = wstr_of(&pin.lnk);
+            let ckey = format!("lnk:{}", lnk_s.to_lowercase());
+            let cached = EXE_ICONS.with_borrow(|m| m.get(&(ckey.clone(), px)).copied());
+            if let Some(ic) = cached {
+                if !ic.is_null() {
+                    pin.icon = ic;
+                }
+            } else {
+                missing_pins.push((ckey, lnk_s, pin.target.clone()));
+            }
         }
     });
-    EXE_ICONS.with_borrow_mut(|icons| {
-        for icon in icons.values() {
-            if !icon.is_null() { DestroyIcon(*icon); }
+    // Collect running window exes missing at `px`
+    BTNS.with_borrow_mut(|btns| {
+        for b in btns.iter_mut().skip(1) {
+            if b.pin.is_some() {
+                continue;
+            }
+            if let Some(&w) = b.wins.first() {
+                let exe = exe_of(w);
+                if !exe.is_empty() && !is_host(&exe) {
+                    let cached = EXE_ICONS.with_borrow(|m| m.get(&(exe.clone(), px)).copied());
+                    if let Some(ic) = cached {
+                        if !ic.is_null() {
+                            b.icon = ic;
+                        }
+                    } else if !missing_exes.contains(&exe) {
+                        missing_exes.push(exe);
+                    }
+                }
+            }
         }
-        icons.clear();
     });
+    // Invalidate META timestamps so next refresh picks up new handles cleanly
+    META.with_borrow_mut(|m| m.clear());
+
+    if missing_pins.is_empty() && missing_exes.is_empty() {
+        return; // 100% cache hit: 0 ms!
+    }
+
+    // Offload shell COM icon extraction to a worker thread so Settings UI & taskbar stay 100% responsive
+    thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let mut results: Vec<(String, isize)> = Vec::with_capacity(missing_pins.len() + missing_exes.len());
+        for (ckey, lnk_s, target) in missing_pins {
+            if ICON_GEN.load(Relaxed) != epoch {
+                // User already picked another size: drop partial work cleanly
+                for (_, h) in results {
+                    if h != 0 { DestroyIcon(h as HICON); }
+                }
+                return;
+            }
+            let ic = lnk_icon_at(&wide(&lnk_s), &target, px);
+            if !ic.is_null() {
+                results.push((ckey, ic as isize));
+            }
+        }
+        for exe in missing_exes {
+            if ICON_GEN.load(Relaxed) != epoch {
+                for (_, h) in results {
+                    if h != 0 { DestroyIcon(h as HICON); }
+                }
+                return;
+            }
+            let ic = item_icon(&exe, px);
+            if !ic.is_null() {
+                results.push((exe, ic as isize));
+            }
+        }
+        ICON_DONE.lock().unwrap().push((px, results));
+        let bar = BAR.load(Relaxed) as HWND;
+        if !bar.is_null() {
+            PostMessageW(bar, ICONS_READY, 0, 0);
+        }
+    });
+}
+
+/// Applies freshly extracted background icons on the UI thread (called on `ICONS_READY`).
+/// Every batch goes into the cache under its own size; only a batch for the size drawn right now touches the pins and
+/// repaints, so the background pass over the other sizes costs nothing on screen.
+unsafe fn apply_loaded_icons(hwnd: HWND) {
+    let batches = std::mem::take(&mut *ICON_DONE.lock().unwrap());
+    if batches.is_empty() {
+        return;
+    }
+    let now_px = icon_px();
+    let mut touched = false;
+    for (px, list) in batches {
+        touched |= px == now_px;
+        EXE_ICONS.with_borrow_mut(|m| {
+            if m.len() > 4096 {
+                // shortcut: only a very long pin list prefetched at every size gets here
+                let used: Vec<HICON> = PINS.with_borrow(|p| p.iter().map(|x| x.icon).collect());
+                for &ic in m.values() {
+                    if !ic.is_null() && !used.contains(&ic) {
+                        DestroyIcon(ic);
+                    }
+                }
+                m.clear();
+            }
+            for (key, h) in list {
+                let ic = h as HICON;
+                if let Some(old) = m.insert((key, px), ic) {
+                    if !old.is_null() && old != ic {
+                        let used = PINS.with_borrow(|p| p.iter().any(|x| x.icon == old));
+                        if !used {
+                            DestroyIcon(old);
+                        }
+                    }
+                }
+            }
+        });
+    }
+    if !touched {
+        return;
+    }
+    PINS.with_borrow_mut(|pins| {
+        for pin in pins.iter_mut() {
+            let ckey = format!("lnk:{}", wstr_of(&pin.lnk).to_lowercase());
+            if let Some(ic) = EXE_ICONS.with_borrow(|m| m.get(&(ckey, now_px)).copied()) {
+                if !ic.is_null() {
+                    pin.icon = ic;
+                }
+            }
+        }
+    });
+    META.with_borrow_mut(|m| m.clear());
     refresh_buttons();
+    InvalidateRect(hwnd, null(), 0);
+    second::invalidate();
+}
+
+unsafe fn lnk_icon_at(lnk: &[u16], target: &str, px: i32) -> HICON {
+    let ic = item_icon(&resolve_cmd(&wstr_of(lnk)), px);
+    if !ic.is_null() {
+        return ic;
+    }
+    let mut icon: HICON = null_mut();
+    if !target.is_empty() {
+        ExtractIconExW(wide(target).as_ptr(), 0, null_mut(), &mut icon, 1);
+    }
+    if icon.is_null() {
+        let mut sfi: SHFILEINFOW = zeroed();
+        SHGetFileInfoW(lnk.as_ptr(), 0, &mut sfi, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_SMALLICON);
+        icon = sfi.hIcon;
+    }
+    icon
 }
 
 /// Icon of a running window for its bar button: its exe's icon at the exact size (cached), else what the window reports.
@@ -1254,7 +1618,8 @@ unsafe fn win_icon(w: HWND) -> HICON {
         }
         return own(w);
     }
-    let ic = EXE_ICONS.with_borrow_mut(|m| *m.entry(exe.clone()).or_insert_with(|| item_icon(&exe, icon_px())));
+    let px = icon_px();
+    let ic = EXE_ICONS.with_borrow_mut(|m| *m.entry((exe.clone(), px)).or_insert_with(|| item_icon(&exe, px)));
     if ic.is_null() { own(w) } else { ic }
 }
 
@@ -1284,7 +1649,8 @@ unsafe fn store_icon(frame: HWND) -> HICON {
         return null_mut();
     }
     let id = format!(r"shell:AppsFolder\{}", wstr_of(&buf));
-    EXE_ICONS.with_borrow_mut(|m| *m.entry(id.clone()).or_insert_with(|| item_icon(&id, icon_px())))
+    let px = icon_px();
+    EXE_ICONS.with_borrow_mut(|m| *m.entry((id.clone(), px)).or_insert_with(|| item_icon(&id, px)))
 }
 
 /// "c:\program files\windowsapps\claude_5.1.0.0_x64__pzs8\app\claude.exe" -> ("claude_pzs8", "app\claude.exe"):
@@ -1591,6 +1957,8 @@ fn refresh_buttons() {
     }
     PRIMARY_N.set(primary);
     BTNS.set(btns);
+    // #458: keep every offered icon size ready in RAM, so the settings' "Icons" row swaps them at once
+    unsafe { prefetch_icons() };
 }
 
 /// One entry per button and monitor, so every index-based click, menu and preview sees only that bar's windows (#350).
@@ -1680,8 +2048,8 @@ fn refresh_status() {
             // The empty-tray check below misses this when some icons already reached the bar.
             announce();
         }
-        if !up && n % 4 == 1 && opt(Opt::NoToasts) == 0 {
-            notif::poll(); // Explorer shows the pop-ups itself when it is there (#223)
+        if n % 3 == 1 && opt(Opt::NoToasts) == 0 {
+            notif::poll(); // keep notification list and toast alerts fresh even when Explorer runs in background
         }
         if TAPPS.with_borrow(|t| t.is_empty()) && n % 4 == 2 {
             announce(); // no icons yet (apps started before us, or explorer restarted): ask them to register again
@@ -1786,13 +2154,15 @@ pub(crate) fn close_bar() {
 }
 
 /// Draws the power buttons; `cell(start, len)` is the button's rectangle along the bar.
-unsafe fn paint_power(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl Fn(i32, i32) -> RECT) {
+unsafe fn paint_power(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, bg_base: u32, translucent: bool, cell: impl Fn(i32, i32) -> RECT) {
     let pill = cell(l.power.0, l.power.1 - l.power.0);
-    fill(dc, pill, mix(pal().bg, pal().hover, 0.6), sc(8));
+    let pill_bg = if translucent { mix(bg_base, pal().text, 0.08) } else { mix(bg_base, pal().hover, 0.6) };
+    let pill_hi = if translucent { mix(bg_base, pal().text, 0.16) } else { mix(pal().hover, pal().accent, 0.35) };
+    fill(dc, pill, pill_bg, sc(8));
     SelectObject(dc, f_glyph);
     for (i, &k) in power_keys().iter().enumerate() {
         let rc = cell(l.power.0 + i as i32 * sc(32), sc(32));
-        glow(dc, k, hot == k, rc, mix(pal().bg, pal().hover, 0.6), mix(pal().hover, pal().accent, 0.35), sc(8));
+        glow(dc, k, hot == k, rc, pill_bg, pill_hi, sc(8));
         text(dc, match k { POW_R => "\u{E777}", POW_S => "\u{E7E8}", _ => "\u{E765}" }, rc, pal().text, DT_CENTER);
     }
 }
@@ -1825,8 +2195,10 @@ fn slot_key(i: i32, lead: &[i32], first: bool, corner: bool) -> i32 {
 }
 
 /// The gear, search and Task View; `cell(start, len)` is a button's rectangle along the bar.
-unsafe fn paint_lead(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl Fn(i32, i32) -> RECT) {
+unsafe fn paint_lead(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, bg_base: u32, translucent: bool, cell: impl Fn(i32, i32) -> RECT) {
     SelectObject(dc, f_glyph);
+    let hover_col = if translucent { mix(bg_base, pal().text, 0.11) } else { pal().hover };
+    let pill_base = if translucent { mix(bg_base, pal().text, 0.08) } else { mix(bg_base, pal().hover, 0.7) };
     let all = [
         (GEAR, (opt(Opt::NoGear) == 0).then_some(l.gear_x), sc(GEAR_X.1), "\u{E713}"),
         (SEARCH, l.lead_pos(SEARCH), l.bw, "\u{E721}"),
@@ -1837,7 +2209,7 @@ unsafe fn paint_lead(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl F
         let slots = lead_keys().iter().filter(|&&x| x == k).count() as i32;
         if slots > 1 {
             let rc = cell(at, slots * (l.bw + l.gap) - l.gap);
-            glow(dc, k, hot == k, rc, mix(pal().bg, pal().hover, 0.7), pal().hover, sc(16));
+            glow(dc, k, hot == k, rc, pill_base, hover_col, sc(16));
             text(dc, glyph, RECT { right: rc.left + sc(36), ..rc }, pal().dim, DT_CENTER);
             SelectObject(dc, bar_fonts()[0]);
             let at = RECT { left: rc.left + sc(38), right: rc.right - sc(8), ..rc };
@@ -1849,7 +2221,7 @@ unsafe fn paint_lead(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl F
             continue;
         }
         let rc = cell(at, len);
-        glow(dc, k, hot == k, rc, pal().bg, pal().hover, sc(8));
+        glow(dc, k, hot == k, rc, bg_base, hover_col, sc(8));
         text(dc, glyph, rc, if hot == k { pal().text } else { mix(pal().dim, pal().text, 0.5) }, DT_CENTER);
     }
 }
@@ -1973,6 +2345,19 @@ fn layout(w: i32) -> Layout {
     let x0 = if i18n::style::align_left() { 0 } else { centered }.min(right_limit).max(left_min); // clear of the gear (and Start if pinned left)
     let start_x = if sl { start_left_x } else { x0 + if opt(Opt::StartFirst) != 0 { 0 } else { lead * (bw + gap) } };
     Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock }
+}
+
+/// The button width and gap the primary bar uses right now. Every bar takes them as its reference, so the icons keep
+/// the same distance from each other on all monitors (#458).
+pub(crate) unsafe fn bar_btn_metrics() -> (i32, i32) {
+    let bar = BAR.load(Relaxed) as HWND;
+    if bar.is_null() {
+        return (sc(44), sc(4));
+    }
+    let mut r: RECT = zeroed();
+    GetClientRect(bar, &mut r);
+    let l = layout(if vert() { r.bottom } else { r.right });
+    (l.bw, l.gap)
 }
 
 unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
@@ -2112,11 +2497,12 @@ unsafe fn bar_anim(hwnd: HWND) {
 
 unsafe fn bar_step(hwnd: HWND) {
     // hides for a fullscreen game or video, and with "auto-hide" on while the pointer is away (never otherwise: not over the desktop, not in any style)
-    let target = if FULLSCREEN.load(Relaxed) || (i18n::style::autohide() && DESK_HIDE.load(Relaxed)) { 0.0 } else { 1.0 };
+    // #458: each half can be switched off now — "never" keeps the bar on screen under a fullscreen app too
+    let target = if (FULLSCREEN.load(Relaxed) && i18n::style::hides_fullscreen()) || (i18n::style::autohide() && DESK_HIDE.load(Relaxed)) { 0.0 } else { 1.0 };
     let now = now_ms();
     let dt = now.saturating_sub(BAR_T.replace(now)).min(50) as f32;
     let p = BAR_P.get();
-    let p = if p < target { (p + dt / 380.0).min(target) } else { (p - dt / 240.0).max(target) };
+    let p = if p < target { (p + dt / 130.0).min(target) } else { (p - dt / 130.0).max(target) };
     BAR_P.set(p);
     let shown = p > 0.0 && IsWindowVisible(hwnd) == 0;
     if shown {
@@ -2161,7 +2547,7 @@ unsafe fn fg_covers(bar: HWND) -> Option<RECT> {
     }
     let mut cls = [0u16; 64];
     let n = GetClassNameW(fg, cls.as_mut_ptr(), 64).max(0) as usize;
-    if matches!(String::from_utf16_lossy(&cls[..n]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "RustExplorer" | "WinRustClip" | "WinRustBarSettings") {
+    if matches!(String::from_utf16_lossy(&cls[..n]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "topbar_second" | "RustExplorer" | "WinRustClip" | "WinRustBarSettings") {
         return None; // the desktop itself is full size (rs-shell's desktop is a rust-explorer window; a file manager is never "fullscreen")
     }
     let mut r: RECT = zeroed();
@@ -2179,6 +2565,40 @@ unsafe fn fg_covers(bar: HWND) -> Option<RECT> {
     fs.then_some(m)
 }
 
+/// A screenshot overlay (ours or Windows'): it covers the whole screen for a moment, and the bar must stay under it
+/// instead of sliding away and popping back when the shot is taken (#458).
+unsafe fn is_capture_overlay(hw: HWND) -> bool {
+    if hw.is_null() || IsWindow(hw) == 0 {
+        return false;
+    }
+    let mut cls = [0u16; 64];
+    let n = GetClassNameW(hw, cls.as_mut_ptr(), 64).max(0) as usize;
+    if String::from_utf16_lossy(&cls[..n]) == "WinRustClip" {
+        return true;
+    }
+    let exe = exe_of(hw);
+    matches!(exe.rsplit('\\').next().unwrap_or(""), "snippingtool.exe" | "screenclippinghost.exe")
+}
+
+/// Shell overlays that take the whole screen for a moment and leave cleanly: Task View, Start, Search, Widgets, quick
+/// settings, the lock screen. Never a game that needs the settle wait below, so the bar must come straight back when
+/// they go (#458: closing Task View used to leave the bar away for up to 1.5 s).
+unsafe fn is_overlay(hw: HWND) -> bool {
+    if hw.is_null() || IsWindow(hw) == 0 {
+        return false;
+    }
+    let mut cls = [0u16; 64];
+    let n = GetClassNameW(hw, cls.as_mut_ptr(), 64).max(0) as usize;
+    if String::from_utf16_lossy(&cls[..n]) == "Windows.UI.Core.CoreWindow" {
+        return true; // every XAML island of the shell (Task View, Start, Search, Widgets)
+    }
+    let exe = exe_of(hw);
+    matches!(
+        exe.rsplit('\\').next().unwrap_or(""),
+        "shellexperiencehost.exe" | "searchhost.exe" | "widgets.exe" | "startmenuexperiencehost.exe" | "textinputhost.exe" | "lockapp.exe"
+    )
+}
+
 /// A game switching into fullscreen leaves the screen without any foreground window for a moment, again and again until it
 /// settles: the bar must not come back in that moment (it would land on top and knock the game out of fullscreen, which then
 /// tries again, in a loop). So the bar returns only once fullscreen has been gone for 1.5 s without a break.
@@ -2190,13 +2610,35 @@ unsafe fn fs_settled(now_fs: bool) -> bool {
     if !FULLSCREEN.load(Relaxed) {
         return false;
     }
+    // #458: an overlay that is gone is gone for good: no settle wait, the bar comes back on the next step.
+    if is_overlay(FS_WND.get() as HWND) {
+        FS_OFF.set(0);
+        return false;
+    }
     if now_ms().saturating_sub(FS_LEFT.get()) < 1500 {
         FS_OFF.set(0);
         return false;
     }
-    // the same window back with a frame (video left fullscreen) or gone: no game switching, no wait (#269)
+    // Fast return (0 ms delay) whenever fullscreen ended cleanly:
+    // - The fullscreen overlay/window (like Windows Task View) was destroyed, hidden, or DWM-cloaked
+    // - Or the same window returned with a normal titlebar frame (video left fullscreen)
+    // - Or focus cleanly moved to a normal framed app window or the desktop (Progman/WorkerW)
+    // Only keep the 1.5 s grace period when fg is null or another borderless window (Direct3D game mode-switch flicker).
     let w = FS_WND.get() as HWND;
-    if !w.is_null() && (IsWindow(w) == 0 || (GetForegroundWindow() == w && IsIconic(w) == 0 && GetWindowLongW(w, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION)) {
+    let mut w_cloaked = 0u32;
+    if !w.is_null() {
+        let _ = DwmGetWindowAttribute(w, 14, &mut w_cloaked as *mut _ as *mut _, 4); // DWMWA_CLOAKED
+    }
+    let fg = GetForegroundWindow();
+    let fg_is_normal = if !fg.is_null() && fg != w {
+        let mut cls = [0u16; 64];
+        let n = GetClassNameW(fg, cls.as_mut_ptr(), 64).max(0) as usize;
+        let is_desk = matches!(String::from_utf16_lossy(&cls[..n]).as_str(), "Progman" | "WorkerW" | "RustExplorer");
+        is_desk || (GetWindowLongW(fg, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION)
+    } else {
+        false
+    };
+    if (!w.is_null() && (IsWindow(w) == 0 || IsWindowVisible(w) == 0 || w_cloaked != 0 || (fg == w && IsIconic(w) == 0 && GetWindowLongW(w, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION))) || fg_is_normal {
         FS_OFF.set(0);
         return false;
     }
@@ -2243,7 +2685,8 @@ unsafe fn fs_update(hwnd: HWND) {
     let over = if vert() {
         if i18n::style::side() == i18n::style::Side::Left { pt.x <= 0 || (pt.x < bar_h() && BAR_P.get() > 0.0) } else { pt.x >= sw - 1 || (pt.x >= sw - bar_h() && BAR_P.get() > 0.0) }
     } else if at_top() { pt.y <= 0 || (pt.y < bar_h() && BAR_P.get() > 0.0) } else { pt.y >= sh - 1 || (pt.y >= sh - bar_h() - dock_gap() && BAR_P.get() > 0.0) };
-    if fs || !(i18n::style::autohide() || dock_covered()) || fly::any_open() || over || tray_in_use() {
+    // #458: while a screenshot overlay is up the bar stays put (auto-hide must not count the pointer as "away" then)
+    if fs || is_capture_overlay(GetForegroundWindow()) || !(i18n::style::autohide() || dock_covered()) || fly::any_open() || over || tray_in_use() {
         DESK_T.set(now);
     }
     let desk = !fs && now.saturating_sub(DESK_T.get()) >= match opt(Opt::HideDelay) { 0 => 2000, ms => ms as u64 }; // #321
@@ -2260,7 +2703,9 @@ unsafe fn fs_update(hwnd: HWND) {
     }
     // the 250 ms watch is only needed while the pointer decides (auto-hide, dock, bar away); otherwise
     // the foreground event, ABN_FULLSCREENAPP and the 1 s tick call this
-    let poll = i18n::style::autohide() || dock() || DESK_HIDE.load(Relaxed) || FS_OFF.get() != 0;
+    // #458: a fullscreen window that goes away without an event (Task View's overlay fades out and is not always
+    // destroyed, hidden or cloaked) must not wait for the 1 s tick: watch at 250 ms while the bar is away for it
+    let poll = i18n::style::autohide() || dock() || DESK_HIDE.load(Relaxed) || FS_OFF.get() != 0 || FULLSCREEN.load(Relaxed);
     if FS_POLL.replace(poll) != poll {
         if poll {
             SetTimer(hwnd, 3, 250, None);
@@ -2283,7 +2728,8 @@ unsafe fn dock_covered() -> bool {
     }
     let fg = GetForegroundWindow();
     // a maximized window never hides the dock (it could stay gone until the window was restored)
-    if fg.is_null() || IsIconic(fg) != 0 || IsZoomed(fg) != 0 || fg == BAR.load(Relaxed) as HWND || fly::any_open() {
+    // #458: a screenshot overlay covering the dock is not a window the dock has to make room for
+    if fg.is_null() || IsIconic(fg) != 0 || IsZoomed(fg) != 0 || fg == BAR.load(Relaxed) as HWND || fly::any_open() || is_capture_overlay(fg) {
         return false;
     }
     let mut r: RECT = zeroed();
@@ -2295,7 +2741,7 @@ unsafe fn dock_covered() -> bool {
 
 /// A bar that should be on screen but is hidden or off its edge (a late display change at boot) is put back (#287).
 unsafe fn keep_in_place(hwnd: HWND) {
-    if FULLSCREEN.load(Relaxed) || i18n::style::autohide() {
+    if (FULLSCREEN.load(Relaxed) && i18n::style::hides_fullscreen()) || i18n::style::autohide() {
         return;
     }
     if BAR_P.get() < 1.0 {
@@ -2489,12 +2935,22 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
     let top = || GetAncestor(w, GA_PARENT) == GetDesktopWindow();
     let relevant = match ev {
         0x0003 => {
+            if let Some(n) = exe_of(w).rsplit('\\').next() {
+                tray::clear_tray_flash_exe(&n.to_lowercase());
+            }
+            FLASH.with_borrow_mut(|f| f.retain(|&x| x != w));
             fs_update(bar); // EVENT_SYSTEM_FOREGROUND: the active button and fullscreen may change
             true
         }
-        0x8001 => known(),           // destroyed: it can no longer be asked anything, but it may be one of ours
+        0x8001 | 0x8003 | 0x8017 => {
+            // Destroyed, hidden, or DWM-cloaked (e.g. Windows Task View closing): update fullscreen immediately with zero poll delay!
+            if w as isize == FS_WND.get() {
+                fs_update(bar);
+            }
+            if ev == 0x8001 { known() } else { top() || known() }
+        }
         0x800C => !known() && top(), // title set: a window with no title had no button yet
-        _ => top() || known(),       // created, shown, hidden, cloaked, uncloaked, minimized, restored
+        _ => top() || known(),       // created, shown, uncloaked, minimized, restored
     };
     if relevant && !WIN_DIRTY.replace(true) {
         SetTimer(bar, 8, 30, None);
@@ -2506,7 +2962,7 @@ unsafe fn view_sig() -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     BTNS.with_borrow(|b| b.iter().for_each(|b| (b.pin, b.icon as usize, b.wins.iter().map(|&w| (w as usize, IsIconic(w))).collect::<Vec<_>>()).hash(&mut h)));
-    (GetForegroundWindow() as usize, BAT.get(), VOL.get(), WIFI.get(), INET.get(), EXPLORER_UP.load(Relaxed), clock_texts(), lang_name()).hash(&mut h);
+    (GetForegroundWindow() as usize, BAT.get(), VOL.get(), WIFI.get(), INET.get(), EXPLORER_UP.load(Relaxed), clock_texts(), lang_name(), notif::unread_count(), tray::hidden_alert(), FLASH.with_borrow(|f| f.len())).hash(&mut h);
     TAPPS.with_borrow(|t| t.iter().for_each(|x| (x.hwnd as usize, x.uid, x.icon as usize, x.hidden, &x.tip).hash(&mut h)));
     h.finish()
 }
@@ -2524,9 +2980,91 @@ unsafe fn clock_texts_of(locale: u32) -> (String, String) {
     (String::from_utf16_lossy(&a[..n]), String::from_utf16_lossy(&b[..m]))
 }
 
+/// Lower-case exe file name (e.g. "weixin.exe", "qq.exe") of a taskbar button (from its open windows or pin target).
+pub(crate) unsafe fn btn_exe_name(b: &Btn) -> String {
+    if let Some(&w) = b.wins.first() {
+        let p = exe_of(w);
+        if let Some(n) = p.rsplit('\\').next() {
+            if !n.is_empty() {
+                return n.to_lowercase();
+            }
+        }
+    }
+    if let Some(pi) = b.pin {
+        return PINS.with_borrow(|pins| {
+            pins.get(pi)
+                .and_then(|p| p.target.rsplit('\\').next())
+                .unwrap_or("")
+                .to_lowercase()
+        });
+    }
+    String::new()
+}
+
+/// True when a taskbar button should flash like Windows (HSHELL_FLASH or WeChat/QQ tray icon blinking).
+pub(crate) unsafe fn btn_flashing(b: &Btn, act: bool) -> bool {
+    if act {
+        return false;
+    }
+    if FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w))) {
+        return true;
+    }
+    let exe = btn_exe_name(b);
+    !exe.is_empty() && tray::tray_is_flashing_exe(&exe)
+}
+
+/// Unread message count for a taskbar button (from Windows notifications, WeChat/QQ tray tooltips, or window titles).
+pub(crate) unsafe fn btn_unread_count(b: &Btn) -> u32 {
+    let exe = btn_exe_name(b);
+    let stem = exe.trim_end_matches(".exe");
+    let aumid = b
+        .wins
+        .first()
+        .map(|&w| win_meta(w).0)
+        .or_else(|| b.pin.and_then(|pi| PINS.with_borrow(|pins| pins.get(pi).map(|p| p.aumid.clone()))))
+        .unwrap_or_default();
+    let mut n = notif::count_for_app(&aumid, stem);
+    n = n.max(tray::tray_unread_for_exe(&exe));
+    for &w in &b.wins {
+        let mut buf = [0u16; 160];
+        let len = GetWindowTextW(w, buf.as_mut_ptr(), 160).max(0) as usize;
+        if len > 0 {
+            if let Some(c) = tray::extract_unread_count(&String::from_utf16_lossy(&buf[..len])) {
+                n = n.max(c);
+            }
+        }
+    }
+    n
+}
+
+/// Draws a crisp red notification counter pill (`count > 0`, e.g. "3", "99+") or dot (`count == 0`) centered at `(cx, cy)`.
+pub(crate) unsafe fn paint_badge(dc: HDC, cx: i32, cy: i32, count: u32, bg_base: u32, col: u32) {
+    if count == 0 {
+        let d = sc(8);
+        fill(dc, RECT { left: cx - d / 2 - 1, top: cy - d / 2 - 1, right: cx + d / 2 + 1, bottom: cy + d / 2 + 1 }, bg_base, d + 2);
+        fill(dc, RECT { left: cx - d / 2, top: cy - d / 2, right: cx + d / 2, bottom: cy + d / 2 }, col, d);
+        return;
+    }
+    let lbl = if count > 99 { "99+".to_string() } else { count.to_string() };
+    let h = sc(14).max(12);
+    let w = match lbl.len() {
+        1 => h,
+        2 => h + sc(4),
+        _ => h + sc(8),
+    };
+    let rc = RECT { left: cx - w / 2, top: cy - h / 2, right: cx + w / 2, bottom: cy + h / 2 };
+    fill(dc, RECT { left: rc.left - 1, top: rc.top - 1, right: rc.right + 1, bottom: rc.bottom + 1 }, bg_base, h + 2);
+    fill(dc, rc, col, h);
+    let fb = CreateFontW(-sc(9).min(-8), 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, wide(ui_face()).as_ptr());
+    let of = SelectObject(dc, fb);
+    text(dc, &lbl, rc, rgb(255, 255, 255), DT_CENTER);
+    SelectObject(dc, of);
+    DeleteObject(fb);
+}
+
 /// The side bar: the same layout as the bottom one, run along the height (top to bottom: gear, search, Start, pins and windows,
 /// tray, system, clock), icons only.
-unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
+unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4], bg_base: u32, translucent: bool) {
     let [f_txt, f_small, f_glyph, f_bold] = fonts;
     let l = layout(cr.bottom);
     let fg = GetForegroundWindow();
@@ -2534,10 +3072,12 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     let cx = (lft + rgt) / 2;
     let left = i18n::style::side() == i18n::style::Side::Left;
     let hot = HOT.get();
-    let active_bg = mix(pal().active, pal().accent, 0.12);
+    let hover_col = if translucent { mix(bg_base, pal().text, 0.11) } else { pal().hover };
+    let active_bg = if translucent { mix(mix(bg_base, pal().text, 0.14), pal().accent, 0.16) } else { mix(pal().active, pal().accent, 0.12) };
     let cell = |y: i32, len: i32| RECT { left: lft, top: y, right: rgt, bottom: y + len };
+    let pulse = ((now_ms() as f32 / 320.0).sin() * 0.5 + 0.5).powf(0.75);
 
-    paint_lead(dc, &l, hot, f_glyph, cell);
+    paint_lead(dc, &l, hot, f_glyph, bg_base, translucent, cell);
 
     BTNS.with_borrow(|btns| {
         for (i, b) in btns.iter().take(PRIMARY_N.get()).enumerate() {
@@ -2545,13 +3085,17 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             let r = cell(y, l.bw);
             let mid = y + l.bw / 2;
             let act = b.wins.contains(&fg);
-            let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w))); // flashing: lit until it is activated
+            let att = i > 0 && btn_flashing(b, act);
+            let unread = if i > 0 { btn_unread_count(b) } else { 0 };
+            if att {
+                BUSY.set(true);
+            }
             let (th, ta, tp) = (hv(i as i32, hot == i as i32), hv(2000 + i as i32, act), press_t(i as i32));
             if th > 0.01 || ta > 0.01 || tp > 0.0 {
-                fill(dc, r, mix(mix(mix(pal().bg, pal().hover, th), active_bg, ta), pal().accent, 0.5 * tp), sc(8));
+                fill(dc, r, mix(mix(mix(bg_base, hover_col, th), active_bg, ta), pal().accent, 0.42 * tp), rr(12));
             }
             if att {
-                fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
+                fill(dc, r, mix(bg_base, FLASH_ORANGE, 0.28 + 0.52 * pulse), rr(12));
             }
             if i == 0 {
                 let t = ((icon_sc(8) as f32) * (1.0 + 0.12 * th) * (1.0 - 0.2 * tp)) as i32;
@@ -2570,32 +3114,42 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic }; // a pin whose icon failed to load (#91)
             let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
             let isz = (icon_px().min(l.bw - sc(6)) as f32 * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
+            let (ix, iy) = (cx - isz / 2, mid - isz / 2);
             if !ic.is_null() {
-                DrawIconEx(dc, cx - isz / 2, mid - isz / 2, ic, isz, isz, 0, null_mut(), DI_NORMAL);
+                DrawIconEx(dc, ix, iy, ic, isz, isz, 0, null_mut(), DI_NORMAL);
+            }
+            if unread > 0 || att {
+                paint_badge(dc, (ix + isz - sc(1)).min(r.right - sc(7)), (iy + sc(2)).max(r.top + sc(7)), unread, bg_base, BADGE_RED);
             }
             if !b.wins.is_empty() {
                 // the running-app pill stands on the edge facing the screen's border
                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
-                let pl = sc(6) + (sc(12) as f32 * ta) as i32;
-                let col = if act || att { pal().accent } else if min { mix(pal().dim, pal().bg, 0.45) } else { pal().dim };
+                let pl = if att { sc(16) } else { sc(6) + (sc(12) as f32 * ta) as i32 };
+                let col = if att { FLASH_ORANGE } else if act { pal().accent } else if min { mix(pal().dim, bg_base, 0.45) } else { pal().dim };
                 let px = if left { sc(1) } else { cr.right - sc(4) };
                 fill(dc, RECT { left: px, top: mid - pl / 2, right: px + sc(3), bottom: mid + pl / 2 }, col, sc(3));
             }
         }
     });
 
-    fill(dc, RECT { left: cx - sc(9), top: l.apps.0 - sc(5), right: cx + sc(9), bottom: l.apps.0 - sc(5) + 1 }, pal().line, 0);
+    fill(dc, RECT { left: cx - sc(9), top: l.apps.0 - sc(5), right: cx + sc(9), bottom: l.apps.0 - sc(5) + 1 }, if translucent { mix(bg_base, pal().text, 0.22) } else { pal().line }, 0);
 
-    glow(dc, TAPP, hot == TAPP, cell(l.apps.0, sc(24)), pal().bg, pal().hover, sc(8));
+    let tf_cell = cell(l.apps.0, sc(24));
+    glow(dc, TAPP, hot == TAPP, tf_cell, bg_base, hover_col, sc(8));
     let turn = ease(hv(TF_KEY, IsWindowVisible(TRAYFLY.get()) != 0));
     chevron(dc, cx, l.apps.0 + sc(12), icon_sc(5), if left { 90.0 } else { 270.0 } + 180.0 * turn, mix(pal().text, pal().accent, turn));
+    if tray::hidden_alert() {
+        let d = sc(6);
+        let (bx, by) = (tf_cell.right - sc(5), tf_cell.top + sc(5));
+        fill(dc, RECT { left: bx - d / 2, top: by - d / 2, right: bx + d / 2, bottom: by + d / 2 }, BAD, d);
+    }
     SelectObject(dc, f_txt);
     let bar = bar_idx();
     TAPPS.with_borrow(|t| {
         for (k, &ix) in bar.iter().enumerate() {
             let (i, ti) = (k + 1, &t[ix]);
             let y = l.apps.0 + i as i32 * sc(24);
-            glow(dc, TAPP + i as i32, hot == TAPP + i as i32, cell(y, sc(24)), pal().bg, pal().hover, sc(8));
+            glow(dc, TAPP + i as i32, hot == TAPP + i as i32, cell(y, sc(24)), bg_base, hover_col, sc(8));
             if !ti.icon.is_null() {
                 let size = icon_sc(16);
                 DrawIconEx(dc, cx - size / 2, y + (sc(24) - size) / 2, ti.icon, size, size, 0, null_mut(), DI_NORMAL);
@@ -2603,14 +3157,14 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
         }
     });
 
-    paint_power(dc, &l, hot, f_glyph, cell);
-    glow(dc, LANG, hot == LANG, cell(l.sys.0, sc(SYS_LANG)), pal().bg, pal().hover, sc(8));
+    paint_power(dc, &l, hot, f_glyph, bg_base, translucent, cell);
+    glow(dc, LANG, hot == LANG, cell(l.sys.0, sc(SYS_LANG)), bg_base, hover_col, sc(8));
     let grp = cell(l.sys.0 + sc(SYS_LANG + 2), l.sys.1 - l.sys.0 - sc(SYS_LANG + 2));
     let (tg, pg) = (hv(SYS_GRP, matches!(hot, WIFI_I | VOL_I | BAT_I) || fly::is_open(fly::Kind::Quick)), press_t(WIFI_I).max(press_t(VOL_I)).max(press_t(BAT_I)));
     if tg > 0.01 || pg > 0.0 {
-        fill(dc, grp, mix(mix(pal().bg, pal().hover, tg), pal().accent, 0.5 * pg), sc(8));
+        fill(dc, grp, mix(mix(bg_base, hover_col, tg), pal().accent, 0.5 * pg), sc(8));
     }
-    text(dc, &lang_name(), cell(l.sys.0, sc(SYS_LANG)), pal().text, DT_CENTER);
+    paint_lang(dc, cell(l.sys.0, sc(SYS_LANG)), f_small, f_glyph, bg_base);
     let y0 = l.sys.0 + sc(SYS_LANG);
     net_icon(dc, cx, y0 + sc(SYS_WIFI) / 2, icon_sc(17), f_glyph);
     SelectObject(dc, f_glyph);
@@ -2624,7 +3178,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
         let (bw, bh) = (icon_sc(SYS_BAT_W), icon_sc(11));
         let (bx, by) = (cx - bw / 2 - sc(1), y1 + sc(SYS_VOL));
         fill(dc, RECT { left: bx, top: by, right: bx + bw, bottom: by + bh }, col, sc(4));
-        fill(dc, RECT { left: bx + sc(1), top: by + sc(1), right: bx + bw - sc(1), bottom: by + bh - sc(1) }, mix(pal().bg, pal().hover, tg), sc(3));
+        fill(dc, RECT { left: bx + sc(1), top: by + sc(1), right: bx + bw - sc(1), bottom: by + bh - sc(1) }, mix(bg_base, hover_col, tg), sc(3));
         let fw = ((bw - sc(4)) * pct / 100).max(sc(1));
         fill(dc, RECT { left: bx + sc(2), top: by + sc(2), right: bx + sc(2) + fw, bottom: by + bh - sc(2) }, col, sc(2));
         fill(dc, RECT { left: bx + bw + sc(1), top: by + sc(3), right: bx + bw + sc(3), bottom: by + bh - sc(3) }, col, sc(1));
@@ -2633,13 +3187,17 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     }
 
     let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
-    glow(dc, CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal), cb, pal().bg, pal().hover, sc(8));
+    glow(dc, CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal), cb, bg_base, hover_col, rr(12));
     let (tm, dt) = clock_texts();
     let mid = (cb.top + cb.bottom) / 2;
     SelectObject(dc, f_bold);
     text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
     SelectObject(dc, f_small);
     text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+    let unread_total = notif::unread_count() as u32;
+    if unread_total > 0 {
+        paint_badge(dc, cb.right - sc(8), cb.top + sc(7), unread_total, bg_base, BADGE_RED);
+    }
 }
 
 thread_local! {
@@ -2658,7 +3216,7 @@ fn key_of(v: impl std::hash::Hash) -> u64 {
 unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
     let h = cr.bottom;
     let p = pal();
-    let key = key_of((cr.right, h, vert(), at_top(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits()));
+    let key = key_of((cr.right, h, vert(), at_top(), i18n::style::side() == i18n::style::Side::Left, i18n::style::light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits()));
     let (mut dc, mut bmp, k) = BG.get();
     if k == key && !dc.is_null() {
         return dc;
@@ -2701,11 +3259,12 @@ fn bar_fonts_key(scale: f32, ui: &str, icon: &str, icon_size: u8) -> u64 {
     key_of((scale.to_bits(), ui, icon, icon_size))
 }
 
-/// The bar's four fonts, made again only when the scale, icon size or style's faces change.
+/// The bar's four fonts, made again only when the scale, icon size, text size, translucency or faces change.
 unsafe fn bar_fonts() -> [HFONT; 4] {
     let icon_size = i18n::style::icon_size();
-    let pct = match opt(Opt::FontPct) { 0 => 100, p => p as i32 }; // text only (#240)
-    let key = bar_fonts_key(SCALE.get(), ui_face(), winrust_common::style::icon_face(), icon_size) ^ pct as u64;
+    let pct = i18n::style::font_pct() as i32; // text only (#240)
+    let translucent = i18n::style::bar_opacity() < 100;
+    let key = bar_fonts_key(SCALE.get(), ui_face(), winrust_common::style::icon_face(), icon_size) ^ (pct as u64) ^ ((translucent as u64) << 63);
     let (fonts, k) = FONTS.get();
     if k == key {
         return fonts;
@@ -2714,11 +3273,191 @@ unsafe fn bar_fonts() -> [HFONT; 4] {
         DeleteObject(f);
     });
     let (face, gface) = (wide(ui_face()), wide(winrust_common::style::icon_face()));
+    // Always use CLEARTYPE_QUALITY (5) for TrueType grid-fitting & 3x subpixel sharpness; present_dual recovers
+    // exact per-channel color with zero color fringing. On translucent glass, use Medium (500) weight like macOS.
     let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
     let icon_px = (16.0 * icon_size as f32 / 100.0).round() as i32;
-    let fonts = [font(&face, 13 * pct / 100, 400), font(&face, 12 * pct / 100, 400), font(&gface, icon_px, 400), font(&face, 13 * pct / 100, 600)];
+    let reg_wt = if translucent { 500 } else { 400 };
+    let fonts = [font(&face, 13 * pct / 100, reg_wt), font(&face, 12 * pct / 100, reg_wt), font(&gface, icon_px, 400), font(&face, 13 * pct / 100, 600)];
     FONTS.set((fonts, key));
     fonts
+}
+
+/// Enables or disables Windows 10/11 GPU Acrylic Liquid Glass blur behind a taskbar window (`SetWindowCompositionAttribute`).
+pub(crate) unsafe fn set_bar_acrylic(hwnd: HWND, enable: bool, pct: u8) {
+    #[repr(C)]
+    struct AccentPolicy {
+        accent_state: u32,
+        accent_flags: u32,
+        gradient_color: u32,
+        animation_id: u32,
+    }
+    #[repr(C)]
+    struct WindowCompositionAttribData {
+        attrib: u32,
+        data: *mut std::ffi::c_void,
+        size: usize,
+    }
+    type SetWcaFn = unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
+    let u32_mod = GetModuleHandleW(wide("user32.dll").as_ptr());
+    let Some(proc_ptr) = GetProcAddress(u32_mod, b"SetWindowCompositionAttribute\0".as_ptr()) else {
+        return;
+    };
+    let set_wca: SetWcaFn = std::mem::transmute(proc_ptr);
+    let mut policy = if enable {
+        // ACCENT_ENABLE_ACRYLICBLURBEHIND (4): GPU frosted blur; alpha >= 1 keeps acrylic active even at 0% tint
+        let alpha = ((pct as u32 * 255) / 100).clamp(1, 248);
+        let grad = (alpha << 24) | (pal().bg & 0x00FF_FFFF);
+        AccentPolicy { accent_state: 4, accent_flags: 2, gradient_color: grad, animation_id: 0 }
+    } else {
+        AccentPolicy { accent_state: 0, accent_flags: 0, gradient_color: 0, animation_id: 0 }
+    };
+    let mut data = WindowCompositionAttribData {
+        attrib: 19, // WCA_ACCENT_POLICY
+        data: &mut policy as *mut _ as *mut std::ffi::c_void,
+        size: size_of::<AccentPolicy>(),
+    };
+    set_wca(hwnd, &mut data);
+}
+
+/// Exact dual-buffer (black + white) alpha recovery for both macOS Liquid Glass and 0%-100% pure translucent taskbars.
+/// Every icon, glyph, and text character stays 100% opaque and razor-sharp while only the taskbar backdrop blurs or fades.
+pub(crate) unsafe fn present_dual(hwnd: HWND, wdc: HDC, w: i32, h: i32, pct: u8, glass: bool, is_vert: bool, draw_fg: impl Fn(HDC, u32)) {
+    if w <= 0 || h <= 0 || wdc.is_null() {
+        return;
+    }
+    let mut bmi: BITMAPINFO = zeroed();
+    bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB as u32;
+
+    let mut bits_b: *mut std::ffi::c_void = null_mut();
+    let mut bits_w: *mut std::ffi::c_void = null_mut();
+    let bmp_b = CreateDIBSection(wdc, &bmi, DIB_RGB_COLORS as u32, &mut bits_b, null_mut(), 0);
+    let bmp_w = CreateDIBSection(wdc, &bmi, DIB_RGB_COLORS as u32, &mut bits_w, null_mut(), 0);
+    if bmp_b.is_null() || bmp_w.is_null() || bits_b.is_null() || bits_w.is_null() {
+        if !bmp_b.is_null() { DeleteObject(bmp_b); }
+        if !bmp_w.is_null() { DeleteObject(bmp_w); }
+        return;
+    }
+    let dc_b = CreateCompatibleDC(wdc);
+    let dc_w = CreateCompatibleDC(wdc);
+    let old_b = SelectObject(dc_b, bmp_b);
+    let old_w = SelectObject(dc_w, bmp_w);
+
+    let n = (w * h) as usize;
+    std::ptr::write_bytes(bits_b as *mut u8, 0x00, n * 4);
+    std::ptr::write_bytes(bits_w as *mut u8, 0xFF, n * 4);
+
+    // Draw identical foreground over pure black and pure white to recover exact per-pixel coverage & premultiplied RGB
+    draw_fg(dc_b, 0x0000_0000);
+    draw_fg(dc_w, 0x00FF_FFFF);
+
+    let pb = std::slice::from_raw_parts_mut(bits_b as *mut u8, n * 4);
+    let pw = std::slice::from_raw_parts(bits_w as *const u8, n * 4);
+    let bg_col = pal().bg;
+    let (bg_r, bg_g, bg_b) = (bg_col & 255, (bg_col >> 8) & 255, (bg_col >> 16) & 255);
+    let a_bg = ((pct as u32 * 255) / 100).max(1); // >= 1 in non-glass layered mode keeps empty bar clicks responsive
+    let (bg_pb, bg_pg, bg_pr) = ((bg_b * a_bg + 127) / 255, (bg_g * a_bg + 127) / 255, (bg_r * a_bg + 127) / 255);
+
+    // Precompute stem-contrast gamma table for ClearType text edges so text stays ink-crisp on 0%-100% Liquid Glass
+    let mut text_gamma = [0u32; 256];
+    for (i, slot) in text_gamma.iter_mut().enumerate() {
+        *slot = (((i as f32 / 255.0).powf(0.76)) * 255.0).round().clamp(0.0, 255.0) as u32;
+    }
+
+    // Recovers exact premultiplied (fb, fg, fr, fg_a) from black & white renders; handles ClearType subpixel edges cleanly with zero color fringing.
+    let recover = |bb: u32, bg2: u32, br: u32, wb: u32, wg: u32, wr: u32| -> (u32, u32, u32, u32) {
+        let ab = 255u32.saturating_sub(wb.saturating_sub(bb));
+        let ag = 255u32.saturating_sub(wg.saturating_sub(bg2));
+        let ar = 255u32.saturating_sub(wr.saturating_sub(br));
+        if ab == ag && ag == ar {
+            // Icons, shapes, GDI+ fills: exact per-pixel coverage already premultiplied in black buffer
+            return (bb.min(ab), bg2.min(ab), br.min(ab), ab);
+        }
+        // ClearType subpixel edge: recover true ink color per channel & boost stem contrast without rainbow fringing
+        let a_avg = (ab + ag + ar + 1) / 3;
+        if a_avg == 0 {
+            return (0, 0, 0, 0);
+        }
+        let fg_a = text_gamma[a_avg.min(255) as usize];
+        let max_a = ab.max(ag).max(ar);
+        let fallback_ink = |b_c: u32, a_c: u32| -> u32 {
+            if a_c >= 20 {
+                ((b_c * 255 + a_c / 2) / a_c).min(255)
+            } else if max_a > 0 {
+                // When one subpixel channel has tiny coverage, estimate luminance from the strongest channel
+                let ref_b = if ar == max_a { br } else if ag == max_a { bg2 } else { bb };
+                ((ref_b * 255 + max_a / 2) / max_a).min(255)
+            } else {
+                0
+            }
+        };
+        let tb = fallback_ink(bb, ab);
+        let tg = fallback_ink(bg2, ag);
+        let tr = fallback_ink(br, ar);
+        (
+            ((tb * fg_a + 127) / 255).min(fg_a),
+            ((tg * fg_a + 127) / 255).min(fg_a),
+            ((tr * fg_a + 127) / 255).min(fg_a),
+            fg_a,
+        )
+    };
+
+    if glass {
+        let light = i18n::style::light();
+        let rim_a: u32 = if light { 150 } else { 58 }; // macOS Liquid Glass crisp white specular rim
+        let rim_p: u32 = rim_a;
+        let top_bar = at_top();
+        let left_bar = i18n::style::side() == i18n::style::Side::Left;
+        for y in 0..h {
+            let row_rim = !is_vert && ((top_bar && y == h - 1) || (!top_bar && y == 0));
+            for x in 0..w {
+                let o = ((y * w + x) as usize) * 4;
+                let (fb, fg3, fr, fg_a) = recover(pb[o] as u32, pb[o + 1] as u32, pb[o + 2] as u32, pw[o] as u32, pw[o + 1] as u32, pw[o + 2] as u32);
+                let is_rim = row_rim || (is_vert && ((left_bar && x == w - 1) || (!left_bar && x == 0)));
+                if is_rim {
+                    let inv = 255 - fg_a;
+                    let oa = fg_a + (rim_a * inv + 127) / 255;
+                    pb[o] = (fb + (rim_p * inv + 127) / 255).min(oa) as u8;
+                    pb[o + 1] = (fg3 + (rim_p * inv + 127) / 255).min(oa) as u8;
+                    pb[o + 2] = (fr + (rim_p * inv + 127) / 255).min(oa) as u8;
+                    pb[o + 3] = oa as u8;
+                } else {
+                    pb[o] = fb as u8;
+                    pb[o + 1] = fg3 as u8;
+                    pb[o + 2] = fr as u8;
+                    pb[o + 3] = fg_a as u8;
+                }
+            }
+        }
+        BitBlt(wdc, 0, 0, w, h, dc_b, 0, 0, SRCCOPY);
+    } else {
+        for i in 0..n {
+            let o = i * 4;
+            let (fb, fg3, fr, fg_a) = recover(pb[o] as u32, pb[o + 1] as u32, pb[o + 2] as u32, pw[o] as u32, pw[o + 1] as u32, pw[o + 2] as u32);
+            let inv = 255 - fg_a;
+            let oa = fg_a + (a_bg * inv + 127) / 255;
+            pb[o] = (fb + (bg_pb * inv + 127) / 255).min(oa) as u8;
+            pb[o + 1] = (fg3 + (bg_pg * inv + 127) / 255).min(oa) as u8;
+            pb[o + 2] = (fr + (bg_pr * inv + 127) / 255).min(oa) as u8;
+            pb[o + 3] = oa as u8;
+        }
+        let mut src = POINT { x: 0, y: 0 };
+        let mut size = SIZE { cx: w, cy: h };
+        let mut bf = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+        UpdateLayeredWindow(hwnd, null_mut(), null_mut(), &mut size, dc_b, &mut src, 0, &mut bf, ULW_ALPHA);
+    }
+
+    SelectObject(dc_b, old_b);
+    SelectObject(dc_w, old_w);
+    DeleteObject(bmp_b);
+    DeleteObject(bmp_w);
+    DeleteDC(dc_b);
+    DeleteDC(dc_w);
 }
 
 unsafe fn paint(hwnd: HWND) {
@@ -2727,153 +3466,185 @@ unsafe fn paint(hwnd: HWND) {
     let mut cr: RECT = zeroed();
     GetClientRect(hwnd, &mut cr);
     let h = cr.bottom;
+    if cr.right <= 0 || h <= 0 {
+        EndPaint(hwnd, &ps);
+        return;
+    }
     BUSY.set(false);
-    let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, h));
-    let old = SelectObject(dc, bmp);
-    // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied
-    BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
-    SetBkMode(dc, TRANSPARENT as i32);
-    let [f_txt, f_small, f_glyph, f_bold] = bar_fonts();
-    let of = SelectObject(dc, f_txt);
-
-    'horiz: {
-
-    if vert() {
-        paint_vert(dc, cr, [f_txt, f_small, f_glyph, f_bold]);
-        break 'horiz;
-    }
-    let l = layout(cr.right);
+    let op = i18n::style::bar_opacity();
+    let glass = op < 100 && i18n::style::bar_glass();
+    let translucent = op < 100;
+    let fonts = bar_fonts();
+    let [f_txt, f_small, f_glyph, f_bold] = fonts;
+    let is_v = vert();
     let fg = GetForegroundWindow();
-    let (top, bot) = (sc(4), h - sc(4));
-    let mid = (top + bot) / 2;
-    let cell = |x: i32, w: i32| RECT { left: x, top, right: x + w, bottom: bot };
     let hot = HOT.get();
-    let active_bg = mix(pal().active, pal().accent, 0.12); // the focused app's button: a hint of the accent, not plain grey
-
-    paint_lead(dc, &l, hot, f_glyph, cell);
-
-    // Start, pinned apps, open windows (center)
-    BTNS.with_borrow(|btns| {
-        for (i, b) in btns.iter().take(PRIMARY_N.get()).enumerate() {
-            let x = l.btn_pos(i as i32);
-            let r = RECT { left: x, top, right: x + l.bw, bottom: bot };
-            let act = b.wins.contains(&fg);
-            let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w))); // flashing: lit until it is activated
-            let (th, ta, tp) = (hv(i as i32, hot == i as i32), hv(2000 + i as i32, act), press_t(i as i32));
-            if th > 0.01 || ta > 0.01 || tp > 0.0 {
-                fill(dc, r, mix(mix(mix(pal().bg, pal().hover, th), active_bg, ta), pal().accent, 0.5 * tp), sc(8));
-            }
-            if att {
-                fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
-            }
-            if i == 0 {
-                // Windows logo in four tiles, lit from the top left; grows a little on hover, squeezes on click
-                let t = ((icon_sc(8) as f32) * (1.0 + 0.12 * th) * (1.0 - 0.2 * tp)) as i32;
-                let (g, cx) = (sc(1).max(1), (r.left + r.right) / 2);
-                let tint = [mix(pal().accent, pal().text, 0.35), mix(pal().accent, pal().text, 0.15), mix(pal().accent, pal().text, 0.15), pal().accent];
-                for (k, (dx, dy)) in [(-1, -1), (0, -1), (-1, 0), (0, 0)].into_iter().enumerate() {
-                    let (px, py) = (cx + if dx < 0 { -t - g } else { g }, mid + if dy < 0 { -t - g } else { g });
-                    fill(dc, RECT { left: px, top: py, right: px + t, bottom: py + t }, tint[k], sc(3));
-                }
-                continue;
-            }
-            let ic = match b.pin {
-                Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
-                None => b.icon,
-            };
-            let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic }; // a pin whose icon failed to load (#91)
-            let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
-            // squeezes on click, grows in when new, lifts a pixel on hover
-            let isz = (icon_px().min(l.bw - sc(6)) as f32 * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
-            if !ic.is_null() {
-                DrawIconEx(dc, x + (l.bw - isz) / 2, mid - isz / 2 - sc(2) - (sc(1) as f32 * th) as i32, ic, isz, isz, 0, null_mut(), DI_NORMAL);
-            }
-            if !b.wins.is_empty() {
-                let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
-                let pw = sc(6) + (sc(12) as f32 * ta) as i32; // the running-app pill stretches when its window is active
-                let py = bot - sc(4);
-                let col = if act || att { pal().accent } else if min { mix(pal().dim, pal().bg, 0.45) } else { pal().dim };
-                fill(dc, RECT { left: x + (l.bw - pw) / 2, top: py, right: x + (l.bw + pw) / 2, bottom: py + sc(3) }, col, sc(3));
-                if b.wins.len() > 1 {
-                    // a second, shorter pill: more than one window behind this button
-                    fill(dc, RECT { left: x + (l.bw + pw) / 2 + sc(2), top: py, right: x + (l.bw + pw) / 2 + sc(5), bottom: py + sc(3) }, col, sc(3));
-                }
-            }
-        }
-    });
-
-    // a hairline between the app buttons and the tray side
-    fill(dc, RECT { left: l.apps.0 - sc(5), top: mid - sc(9), right: l.apps.0 - sc(5) + 1, bottom: mid + sc(9) }, pal().line, 0);
-
-    // tray apps
-    glow(dc, TAPP, hot == TAPP, cell(l.apps.0, sc(24)), pal().bg, pal().hover, sc(8));
-    SelectObject(dc, f_glyph);
-    let open_tf = IsWindowVisible(TRAYFLY.get()) != 0;
-    let turn = ease(hv(TF_KEY, open_tf)); // the chevron turns over as the flyout opens, and back
-    let cc = cell(l.apps.0, sc(24));
-    chevron(dc, (cc.left + cc.right) / 2, mid, icon_sc(5), if at_top() { 180.0 } else { 0.0 } + 180.0 * turn, mix(pal().text, pal().accent, turn));
-    SelectObject(dc, f_txt);
-    let bar = bar_idx();
-    TAPPS.with_borrow(|t| {
-        for (k, &ix) in bar.iter().enumerate() {
-            let (i, ti) = (k + 1, &t[ix]);
-            let x = l.apps.0 + i as i32 * sc(24);
-            glow(dc, TAPP + i as i32, hot == TAPP + i as i32, cell(x, sc(24)), pal().bg, pal().hover, sc(8));
-            if !ti.icon.is_null() {
-                let size = icon_sc(16);
-                DrawIconEx(dc, x + (sc(24) - size) / 2, mid - size / 2, ti.icon, size, size, 0, null_mut(), DI_NORMAL);
-            }
-        }
-    });
-
-    widgets::paint(dc, l.wid.0, top, bot);
-    // system group: language on its own, then one pill for wifi + volume + battery (like Windows 11: they open one panel)
-    paint_power(dc, &l, hot, f_glyph, |s, len| RECT { left: s, top, right: s + len, bottom: bot });
-    let tb = RECT { left: l.sys.0, top, right: l.sys.1, bottom: bot };
-    glow(dc, LANG, hot == LANG, cell(tb.left, sc(SYS_LANG)), pal().bg, pal().hover, sc(8));
-    let grp = RECT { left: tb.left + sc(SYS_LANG + 2), top, right: tb.right, bottom: bot };
-    let (tg, pg) = (hv(SYS_GRP, matches!(hot, WIFI_I | VOL_I | BAT_I) || fly::is_open(fly::Kind::Quick)), press_t(WIFI_I).max(press_t(VOL_I)).max(press_t(BAT_I)));
-    if tg > 0.01 || pg > 0.0 {
-        fill(dc, grp, mix(mix(pal().bg, pal().hover, tg), pal().accent, 0.5 * pg), sc(8));
-    }
-    let x = tb.left + sc(SYS_LANG);
-    text(dc, &lang_name(), cell(tb.left, sc(SYS_LANG)), pal().text, DT_CENTER);
-    net_icon(dc, x + sc(SYS_WIFI) / 2, mid, icon_sc(17), f_glyph);
-    SelectObject(dc, f_glyph);
-    let (vol, muted) = VOL.get();
-    let vg = if muted || vol == 0 { "\u{E74F}" } else if vol < 34 { "\u{E993}" } else if vol < 67 { "\u{E994}" } else { "\u{E995}" };
-    let xv = x + sc(SYS_WIFI);
-    text(dc, vg, cell(xv, sc(SYS_VOL)), if muted { BAD } else { pal().text }, DT_CENTER);
-    let (pct, ac) = BAT.get();
-    if pct >= 0 {
-        let x = xv + sc(SYS_VOL);
-        let col = if ac { GOOD } else if pct <= 15 { BAD } else { pal().text };
-        let (bw, bh) = (icon_sc(SYS_BAT_W), icon_sc(11));
-        let by = mid - bh / 2;
-        fill(dc, RECT { left: x, top: by, right: x + bw, bottom: by + bh }, col, sc(4)); // outline
-        fill(dc, RECT { left: x + sc(1), top: by + sc(1), right: x + bw - sc(1), bottom: by + bh - sc(1) }, mix(pal().bg, pal().hover, tg), sc(3));
-        let fw = ((bw - sc(4)) * pct / 100).max(sc(1));
-        fill(dc, RECT { left: x + sc(2), top: by + sc(2), right: x + sc(2) + fw, bottom: by + bh - sc(2) }, col, sc(2));
-        fill(dc, RECT { left: x + bw + sc(1), top: by + sc(3), right: x + bw + sc(3), bottom: by + bh - sc(3) }, col, sc(1)); // terminal nub
-        SelectObject(dc, f_txt);
-        text(dc, &format!("{pct}%"), cell(x + bw + sc(8), sc(SYS_BAT_PCT)), pal().text, DT_LEFT);
-    }
-
-    // time (semibold) over the date (dimmed); the cell is as wide as the wider line, so both get the same air
-    let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
-    glow(dc, CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal), cb, pal().bg, pal().hover, sc(8));
     let (tm, dt) = clock_texts();
-    SelectObject(dc, f_bold);
-    text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
-    SelectObject(dc, f_small);
-    text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
-    }
+    let unread_total = notif::unread_count() as u32;
+    let has_hidden_alert = tray::hidden_alert();
+    let pulse = ((now_ms() as f32 / 320.0).sin() * 0.5 + 0.5).powf(0.75);
 
-    BitBlt(wdc, 0, 0, cr.right, h, dc, 0, 0, SRCCOPY);
-    SelectObject(dc, of);
-    SelectObject(dc, old);
-    DeleteObject(bmp);
-    DeleteDC(dc);
+    let draw_fg = |dc: HDC, bg_base: u32| {
+        SetBkMode(dc, TRANSPARENT as i32);
+        let of = SelectObject(dc, f_txt);
+        if is_v {
+            paint_vert(dc, cr, fonts, bg_base, translucent);
+            SelectObject(dc, of);
+            return;
+        }
+        let l = layout(cr.right);
+        let (top, bot) = (sc(4), h - sc(4));
+        let mid = (top + bot) / 2;
+        let cell = |x: i32, w: i32| RECT { left: x, top, right: x + w, bottom: bot };
+        let hover_col = if translucent { mix(bg_base, pal().text, 0.11) } else { pal().hover };
+        let active_bg = if translucent { mix(mix(bg_base, pal().text, 0.14), pal().accent, 0.16) } else { mix(pal().active, pal().accent, 0.12) };
+
+        paint_lead(dc, &l, hot, f_glyph, bg_base, translucent, cell);
+
+        // Start, pinned apps, open windows (center)
+        BTNS.with_borrow(|btns| {
+            for (i, b) in btns.iter().take(PRIMARY_N.get()).enumerate() {
+                let x = l.btn_pos(i as i32);
+                let r = RECT { left: x, top, right: x + l.bw, bottom: bot };
+                let act = b.wins.contains(&fg);
+                let att = i > 0 && btn_flashing(b, act);
+                let unread = if i > 0 { btn_unread_count(b) } else { 0 };
+                if att {
+                    BUSY.set(true);
+                }
+                let (th, ta, tp) = (hv(i as i32, hot == i as i32), hv(2000 + i as i32, act), press_t(i as i32));
+                if th > 0.01 || ta > 0.01 || tp > 0.0 {
+                    fill(dc, r, mix(mix(mix(bg_base, hover_col, th), active_bg, ta), pal().accent, 0.42 * tp), rr(12));
+                }
+                if att {
+                    fill(dc, r, mix(bg_base, FLASH_ORANGE, 0.28 + 0.52 * pulse), rr(12));
+                }
+                if i == 0 {
+                    // Windows logo in four tiles, lit from the top left; grows a little on hover, squeezes on click
+                    let t = ((icon_sc(8) as f32) * (1.0 + 0.12 * th) * (1.0 - 0.2 * tp)) as i32;
+                    let (g, cx) = (sc(1).max(1), (r.left + r.right) / 2);
+                    let tint = [mix(pal().accent, pal().text, 0.35), mix(pal().accent, pal().text, 0.15), mix(pal().accent, pal().text, 0.15), pal().accent];
+                    for (k, (dx, dy)) in [(-1, -1), (0, -1), (-1, 0), (0, 0)].into_iter().enumerate() {
+                        let (px, py) = (cx + if dx < 0 { -t - g } else { g }, mid + if dy < 0 { -t - g } else { g });
+                        fill(dc, RECT { left: px, top: py, right: px + t, bottom: py + t }, tint[k], sc(3));
+                    }
+                    continue;
+                }
+                let ic = match b.pin {
+                    Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
+                    None => b.icon,
+                };
+                let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic }; // a pin whose icon failed to load (#91)
+                let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
+                // squeezes on click, grows in when new, lifts a pixel on hover
+                let isz = (icon_px().min(l.bw - sc(6)) as f32 * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
+                let (ix, iy) = (x + (l.bw - isz) / 2, mid - isz / 2 - sc(2) - (sc(1) as f32 * th) as i32);
+                if !ic.is_null() {
+                    DrawIconEx(dc, ix, iy, ic, isz, isz, 0, null_mut(), DI_NORMAL);
+                }
+                if unread > 0 || att {
+                    paint_badge(dc, (ix + isz - sc(1)).min(r.right - sc(7)), (iy + sc(2)).max(r.top + sc(7)), unread, bg_base, BADGE_RED);
+                }
+                if !b.wins.is_empty() {
+                    let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
+                    let pw = if att { sc(16) } else { sc(6) + (sc(12) as f32 * ta) as i32 }; // full-width orange bar when flashing
+                    let py = bot - sc(4);
+                    let col = if att { FLASH_ORANGE } else if act { pal().accent } else if min { mix(pal().dim, bg_base, 0.45) } else { pal().dim };
+                    fill(dc, RECT { left: x + (l.bw - pw) / 2, top: py, right: x + (l.bw + pw) / 2, bottom: py + sc(3) }, col, sc(3));
+                    if b.wins.len() > 1 {
+                        // a second, shorter pill: more than one window behind this button
+                        fill(dc, RECT { left: x + (l.bw + pw) / 2 + sc(2), top: py, right: x + (l.bw + pw) / 2 + sc(5), bottom: py + sc(3) }, col, sc(3));
+                    }
+                }
+            }
+        });
+
+        // a hairline between the app buttons and the tray side
+        fill(dc, RECT { left: l.apps.0 - sc(5), top: mid - sc(9), right: l.apps.0 - sc(5) + 1, bottom: mid + sc(9) }, if translucent { mix(bg_base, pal().text, 0.22) } else { pal().line }, 0);
+
+        // tray apps
+        let cc = cell(l.apps.0, sc(24));
+        glow(dc, TAPP, hot == TAPP, cc, bg_base, hover_col, sc(8));
+        SelectObject(dc, f_glyph);
+        let open_tf = IsWindowVisible(TRAYFLY.get()) != 0;
+        let turn = ease(hv(TF_KEY, open_tf)); // the chevron turns over as the flyout opens, and back
+        chevron(dc, (cc.left + cc.right) / 2, mid, icon_sc(5), if at_top() { 180.0 } else { 0.0 } + 180.0 * turn, mix(pal().text, pal().accent, turn));
+        if has_hidden_alert {
+            let d = sc(6);
+            let (bx, by) = (cc.right - sc(4), cc.top + sc(5));
+            fill(dc, RECT { left: bx - d / 2, top: by - d / 2, right: bx + d / 2, bottom: by + d / 2 }, BAD, d);
+        }
+        SelectObject(dc, f_txt);
+        let bar = bar_idx();
+        TAPPS.with_borrow(|t| {
+            for (k, &ix) in bar.iter().enumerate() {
+                let (i, ti) = (k + 1, &t[ix]);
+                let x = l.apps.0 + i as i32 * sc(24);
+                glow(dc, TAPP + i as i32, hot == TAPP + i as i32, cell(x, sc(24)), bg_base, hover_col, sc(8));
+                if !ti.icon.is_null() {
+                    let size = icon_sc(16);
+                    DrawIconEx(dc, x + (sc(24) - size) / 2, mid - size / 2, ti.icon, size, size, 0, null_mut(), DI_NORMAL);
+                }
+            }
+        });
+
+        widgets::paint(dc, l.wid.0, top, bot, bg_base);
+        // system group: IME icon on its own, then one pill for wifi + volume + battery (like Windows 11: they open one panel)
+        paint_power(dc, &l, hot, f_glyph, bg_base, translucent, |s, len| RECT { left: s, top, right: s + len, bottom: bot });
+        let tb = RECT { left: l.sys.0, top, right: l.sys.1, bottom: bot };
+        glow(dc, LANG, hot == LANG, cell(tb.left, sc(SYS_LANG)), bg_base, hover_col, rr(12));
+        let grp = RECT { left: tb.left + sc(SYS_LANG + 2), top, right: tb.right, bottom: bot };
+        let (tg, pg) = (hv(SYS_GRP, matches!(hot, WIFI_I | VOL_I | BAT_I) || fly::is_open(fly::Kind::Quick)), press_t(WIFI_I).max(press_t(VOL_I)).max(press_t(BAT_I)));
+        let grp_base = mix(bg_base, pal().text, if translucent { 0.07 } else if i18n::style::light() { 0.03 } else { 0.035 });
+        fill(dc, grp, mix(mix(grp_base, hover_col, tg), pal().accent, 0.4 * pg), rr(12));
+        paint_lang(dc, cell(tb.left, sc(SYS_LANG)), f_small, f_glyph, bg_base);
+        let x = tb.left + sc(SYS_LANG);
+        net_icon(dc, x + sc(SYS_WIFI) / 2, mid, icon_sc(17), f_glyph);
+        SelectObject(dc, f_glyph);
+        let (vol, muted) = VOL.get();
+        let vg = if muted || vol == 0 { "\u{E74F}" } else if vol < 34 { "\u{E993}" } else if vol < 67 { "\u{E994}" } else { "\u{E995}" };
+        let xv = x + sc(SYS_WIFI);
+        text(dc, vg, cell(xv, sc(SYS_VOL)), if muted { BAD } else { pal().text }, DT_CENTER);
+        let (pct, ac) = BAT.get();
+        if pct >= 0 {
+            let x = xv + sc(SYS_VOL);
+            let col = if ac { GOOD } else if pct <= 15 { BAD } else { pal().text };
+            let (bw, bh) = (icon_sc(SYS_BAT_W), icon_sc(11));
+            let by = mid - bh / 2;
+            fill(dc, RECT { left: x, top: by, right: x + bw, bottom: by + bh }, col, sc(4)); // outline
+            fill(dc, RECT { left: x + sc(1), top: by + sc(1), right: x + bw - sc(1), bottom: by + bh - sc(1) }, mix(bg_base, hover_col, tg), sc(3));
+            let fw = ((bw - sc(4)) * pct / 100).max(sc(1));
+            fill(dc, RECT { left: x + sc(2), top: by + sc(2), right: x + sc(2) + fw, bottom: by + bh - sc(2) }, col, sc(2));
+            fill(dc, RECT { left: x + bw + sc(1), top: by + sc(3), right: x + bw + sc(3), bottom: by + bh - sc(3) }, col, sc(1)); // terminal nub
+            SelectObject(dc, f_txt);
+            text(dc, &format!("{pct}%"), cell(x + bw + sc(8), sc(SYS_BAT_PCT)), pal().text, DT_LEFT);
+        }
+
+        // time (semibold) over the date (dimmed); the cell is as wide as the wider line, so both get the same air
+        let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
+        glow(dc, CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal), cb, bg_base, hover_col, rr(12));
+        SelectObject(dc, f_bold);
+        text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
+        SelectObject(dc, f_small);
+        text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+        if unread_total > 0 {
+            paint_badge(dc, cb.right - sc(8), cb.top + sc(7), unread_total, bg_base, BADGE_RED);
+        }
+        SelectObject(dc, of);
+    };
+
+    if op >= 100 {
+        let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, h));
+        let old = SelectObject(dc, bmp);
+        BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
+        draw_fg(dc, pal().bg);
+        BitBlt(wdc, 0, 0, cr.right, h, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, old);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+    } else {
+        present_dual(hwnd, wdc, cr.right, h, op, glass, is_v, draw_fg);
+    }
     if BUSY.get() {
         SetTimer(hwnd, 4, 16, None); // next animation frame
     } else {
@@ -2998,6 +3769,10 @@ fn windows_ru(n: usize) -> String {
 /// Right-click menu of an app button, like the Windows 11 jump list: the app on top, its windows (when there are several),
 /// open / pin / Start, then close and end process in red.
 unsafe fn app_menu(hwnd: HWND, h: i32) {
+    app_menu_at(hwnd, h, tip_cx(&bar_layout(hwnd), h), false);
+}
+
+pub(crate) unsafe fn app_menu_at(hwnd: HWND, h: i32, cx: i32, secondary: bool) {
     #[derive(Clone, Copy)]
     enum A {
         Win(HWND),
@@ -3062,7 +3837,7 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
     let acts: Vec<A> = items.iter().map(|x| x.1).collect();
     let items = items.into_iter().map(|x| x.0).collect();
     let first_pid = wins.first().map_or(0, |&w| { let mut pid = 0; GetWindowThreadProcessId(w, &mut pid); pid });
-    fly::menu(tip_cx(&bar_layout(hwnd), h), Some((icon, "", name, sub)), items, move |i| {
+    fly::menu(cx, Some((icon, "", name, sub)), items, move |i| {
         match acts.get(i).copied() {
             Some(A::Win(w)) => {
                 bring(w);
@@ -3119,7 +3894,13 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
             None => {}
         }
         InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0);
+        second::invalidate();
     });
+    if secondary {
+        let mut br: RECT = zeroed();
+        GetWindowRect(hwnd, &mut br);
+        fly::move_to_bar(fly::Kind::Menu, br, at_top());
+    }
 }
 
 /// Where a window goes on monitor `to`: the same place as on `from`, pulled in if it would hang over the edge.
@@ -3407,7 +4188,17 @@ unsafe fn start_menu() {
             "!taskview" => keys(&[VK_LWIN, VK_TAB]), // virtual desktops (#83)
             "!lock" => quiet(Command::new("rundll32.exe").args(["user32.dll,LockWorkStation"])),
             "!sleep" => fly::sleep_now(),
-            "!hibernate" => quiet(Command::new("shutdown").arg("/h")),
+            // `shutdown /h` fails silently without the privilege, which is why this item looked dead (#458)
+            "!hibernate" => {
+                if winrust_common::power::hibernate_allowed() {
+                    std::thread::spawn(|| {
+                        winrust_common::power::hibernate_now();
+                    });
+                } else {
+                    let t = t!("Гибернация выключена в схеме питания: включите её в параметрах питания", "Hibernation is switched off in the power plan: turn it on in power settings", ja: "電源プランで休止状態が無効になっています: 電源設定で有効にしてください", pt: "A hibernação está desativada no plano de energia: ative-a nas configurações de energia", zh: "电源计划中已关闭休眠：请在电源设置中开启");
+                    MessageBoxW(BAR.load(Relaxed) as HWND, wide(t).as_ptr(), wide("WinRust").as_ptr(), MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
+                }
+            }
             "!restart" => quiet(Command::new("shutdown").args(["/r", "/t", "0"])),
             "!shutdown" => quiet(Command::new("shutdown").args(["/s", "/t", "0"])),
             _ => open(&wide(to)),
@@ -3730,9 +4521,9 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
         CLOCK => (l.clock.0 + l.clock.1) / 2,
         SHOWDESK => l.clock.1 + sc(3),
         POW_R | POW_S | KEYB => l.power.0 + power_keys().iter().position(|&k| k == h).unwrap_or(0) as i32 * sc(32) + sc(16),
-        LANG => l.sys.0 + sc(21),
-        WIFI_I => l.sys.0 + sc(58),
-        VOL_I => l.sys.0 + sc(90),
+        LANG => l.sys.0 + sc(SYS_LANG / 2),
+        WIFI_I => l.sys.0 + sc(SYS_LANG + SYS_WIFI / 2),
+        VOL_I => l.sys.0 + sc(SYS_LANG + SYS_WIFI + SYS_VOL / 2),
         BAT_I => l.sys.0 + sc(130),
         t if (TAPP..TAPP + 100).contains(&t) => l.apps.0 + (t - TAPP) * sc(24) + sc(12),
         i => l.btn_pos(i) + l.bw / 2,
@@ -3763,12 +4554,58 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         let w = lp as HWND;
         match wp {
-            0x8006 => FLASH.with_borrow_mut(|f| if !f.contains(&w) { f.push(w) }), // HSHELL_FLASH
+            0x8006 => {
+                let added = FLASH.with_borrow_mut(|f| {
+                    if !f.contains(&w) {
+                        f.push(w);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if added && opt(Opt::NoToasts) == 0 && !FULLSCREEN.load(Relaxed) && !fly::any_open() && GetForegroundWindow() != w {
+                    let now = now_ms();
+                    let ok = FLASH_TOASTED.with_borrow_mut(|m| {
+                        let prev = m.get(&(w as usize)).copied().unwrap_or(0);
+                        if now.saturating_sub(prev) >= 15_000 {
+                            m.insert(w as usize, now);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if ok {
+                        let mut tb = [0u16; 160];
+                        let n = GetWindowTextW(w, tb.as_mut_ptr(), 160).max(0) as usize;
+                        let title = String::from_utf16_lossy(&tb[..n]).trim().to_string();
+                        let exe = exe_of(w);
+                        let app = std::path::Path::new(&exe).file_stem().unwrap_or_default().to_string_lossy().to_string();
+                        if !title.is_empty() || !app.is_empty() {
+                            let head = if app.is_empty() { title.clone() } else { app };
+                            let body = if title.is_empty() || title == head {
+                                t!("Новое сообщение", "New notification", ja: "新しい通知", pt: "Nova notificação", zh: "收到新消息，点击查看").to_string()
+                            } else {
+                                title
+                            };
+                            show_toast(format!("{head}\n{body}"), tip_cx(&bar_layout(hwnd), CLOCK), w);
+                            SetTimer(hwnd, 6, 5500, None);
+                        }
+                    }
+                }
+            }
             4 | 0x8004 | 2 => FLASH.with_borrow_mut(|f| f.retain(|&x| x != w)), // activated (HSHELL_WINDOWACTIVATED / RUDEAPPACTIVATED), destroyed
             _ => return 0,
         }
         InvalidateRect(hwnd, null(), 0);
         second::invalidate();
+        return 0;
+    }
+    if msg != 0 && msg == hotkeys::changed_msg() {
+        hotkeys::reload();
+        return 0;
+    }
+    if msg != 0 && msg == hotkeys::record_msg() {
+        HK_PAUSED.store(wp != 0, Relaxed);
         return 0;
     }
     if msg != 0 && msg == TB_MSG.get() {
@@ -3828,15 +4665,107 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         0x031D => hist::on_update(hwnd), // WM_CLIPBOARDUPDATE
         NEXT_LANG => next_lang(hwnd, wp == 1),
+        ICONS_READY => apply_loaded_icons(hwnd),
         TILE_WINDOWS => tile_windows(),
+        HK_CMD => {
+            use hotkeys::HkAction;
+            let fg_app = || -> HWND {
+                let w = GetForegroundWindow();
+                if w.is_null() || w == hwnd { null_mut() } else { w }
+            };
+            let snap_half = |left: bool| {
+                let w = fg_app();
+                if w.is_null() { return; }
+                let mut mi: MONITORINFO = zeroed();
+                mi.cbSize = size_of::<MONITORINFO>() as u32;
+                if GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mut mi) != 0 {
+                    let wa = mi.rcWork;
+                    let mid = (wa.left + wa.right) / 2;
+                    if IsZoomed(w) != 0 {
+                        ShowWindow(w, SW_RESTORE);
+                    }
+                    let (x, width) = if left { (wa.left, mid - wa.left) } else { (mid, wa.right - mid) };
+                    SetWindowPos(w, null_mut(), x, wa.top, width, wa.bottom - wa.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            };
+            match wp {
+                x if x == HkAction::ShowDesktop as usize => winrust_common::desktop::toggle(),
+                x if x == HkAction::FileExplorer as usize => {
+                    if let Some(rx) = winrust_common::file_manager() {
+                        let _ = i18n::launch::program(&rx.to_string_lossy());
+                    } else {
+                        let _ = Command::new("explorer.exe").spawn();
+                    }
+                }
+                x if x == HkAction::Settings as usize => open(&wide("ms-settings:")),
+                x if x == HkAction::QuickPanel as usize => fly::toggle(fly::Kind::Quick),
+                x if x == HkAction::NotifCenter as usize => fly::toggle(fly::Kind::Cal),
+                x if x == HkAction::Search as usize => fly::toggle(fly::Kind::Start),
+                x if x == HkAction::LockScreen as usize => {
+                    let _ = Command::new("rundll32.exe").args(["user32.dll,LockWorkStation"]).creation_flags(NO_WINDOW).spawn();
+                }
+                x if x == HkAction::TaskView as usize => {
+                    if !find_other("Shell_TrayWnd").is_null() {
+                        keys(&[VK_LWIN, VK_TAB]);
+                    } else {
+                        SWITCHING.store(true, Relaxed);
+                        alt_tab(false);
+                    }
+                }
+                x if x == HkAction::SnapLeft as usize => snap_half(true),
+                x if x == HkAction::SnapRight as usize => snap_half(false),
+                x if x == HkAction::WinMaximize as usize => {
+                    let w = fg_app();
+                    if !w.is_null() {
+                        ShowWindow(w, SW_MAXIMIZE);
+                    }
+                }
+                x if x == HkAction::WinRestore as usize => {
+                    let w = fg_app();
+                    if !w.is_null() {
+                        if IsZoomed(w) != 0 {
+                            ShowWindow(w, SW_RESTORE);
+                        } else {
+                            note_minimize(w);
+                            ShowWindow(w, SW_MINIMIZE);
+                        }
+                    }
+                }
+                x if x == HkAction::MinimizeAll as usize => {
+                    let wins: Vec<HWND> = BTNS.with_borrow(|b| b.iter().flat_map(|b| b.wins.iter().copied()).filter(|&w| IsIconic(w) == 0).collect());
+                    for w in wins {
+                        note_minimize(w);
+                        ShowWindow(w, SW_MINIMIZE);
+                    }
+                }
+                x if x == HkAction::TaskManager as usize => {
+                    let tm = std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join(r"rtaskmgr\rtaskmgr-win32.exe")).filter(|p| p.is_file());
+                    if let Some(exe) = tm {
+                        let _ = i18n::launch::program(&exe.to_string_lossy());
+                    } else {
+                        let _ = Command::new("taskmgr.exe").spawn();
+                    }
+                }
+                x if x == HkAction::BarSettings as usize => bar_settings(),
+                x if x == HkAction::ProjectDisplay as usize => {
+                    let _ = Command::new("DisplaySwitch.exe").creation_flags(NO_WINDOW).spawn();
+                }
+                x if x == HkAction::EmojiPanel as usize => {
+                    keys(&[VK_LWIN, 0xBE]);
+                }
+                _ => {}
+            }
+        }
         ALT_UP if wp == 2 => alt_close(),
         ALT_UP => alt_done(wp == 1),
         TOAST => {
             let text = notif::FRESH.lock().unwrap().drain(..).map(|n| format!("{}\n{}", n.app, n.text)).collect::<Vec<_>>().join("\n\n");
             if !text.is_empty() && !fly::any_open() {
-                show_tip(text, tip_cx(&bar_layout(hwnd), CLOCK));
+                show_toast(text, tip_cx(&bar_layout(hwnd), CLOCK), null_mut());
                 SetTimer(hwnd, 6, 6000, None);
             }
+            InvalidateRect(hwnd, null(), 0);
+            second::invalidate();
         }
         SNIP if wp == 1 && opt(Opt::PrtScRegion) == 0 => screenshot_notice(hwnd),
         SNIP if wp == 2 => clip_notice(hwnd),
@@ -3994,7 +4923,7 @@ fn main() {
             return;
         }
         if std::env::args().any(|a| a == "--shot") {
-            SetProcessDPIAware();
+            i18n::style::enable_per_monitor_dpi();
             let (mut tok, mut inp): (usize, GdiplusStartupInput) = (0, zeroed());
             inp.GdiplusVersion = 1;
             GdiplusStartup(&mut tok, &inp, null_mut());
@@ -4003,7 +4932,7 @@ fn main() {
         }
         // `topbar --preview quick|wifi`: one flyout on its own (no bar, no hooks), to look at a style change; the process is closed by hand
         if let Some(p) = std::env::args().skip_while(|a| a != "--preview").nth(1) {
-            SetProcessDPIAware();
+            i18n::style::enable_per_monitor_dpi();
             let (mut tok, mut inp): (usize, GdiplusStartupInput) = (0, zeroed());
             inp.GdiplusVersion = 1;
             GdiplusStartup(&mut tok, &inp, null_mut());
@@ -4036,7 +4965,7 @@ fn main() {
         GdiplusStartup(&mut gtok, &gin, null_mut()); // anti-aliased shapes; fill() falls back to GDI if this failed
         TB_MSG.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
         SH_MSG.set(RegisterWindowMessageW(wide("SHELLHOOK").as_ptr()));
-        SetProcessDPIAware();
+        i18n::style::enable_per_monitor_dpi();
         let dc = GetDC(null_mut());
         SCALE.set(GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0);
         ReleaseDC(null_mut(), dc);
@@ -4050,7 +4979,7 @@ fn main() {
         let class = wide("topbar");
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() };
         RegisterClassW(&wc);
-        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, GetSystemMetrics(SM_CXSCREEN), bar_h(), null_mut(), null_mut(), hi, null());
+        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, GetSystemMetrics(SM_CXSCREEN), bar_h(), null_mut(), null_mut(), hi, null());
         // Our own Shell_TrayWnd (hidden, topmost, so apps find it before explorer's): apps register their tray icons here.
         let tc = wide("Shell_TrayWnd");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(tray_proc), hInstance: hi, lpszClassName: tc.as_ptr(), ..zeroed() });
@@ -4063,6 +4992,8 @@ fn main() {
         ChangeWindowMessageFilterEx(HOST.get(), SH_MSG.get(), MSGFLT_ALLOW, null_mut());
         ChangeWindowMessageFilterEx(hwnd, CALLBACK, MSGFLT_ALLOW, null_mut());
         ChangeWindowMessageFilterEx(hwnd, TB_MSG.get(), MSGFLT_ALLOW, null_mut()); // explorer restarted (it runs unelevated)
+        ChangeWindowMessageFilterEx(hwnd, hotkeys::changed_msg(), MSGFLT_ALLOW, null_mut()); // rust-settings changed shortcuts
+        ChangeWindowMessageFilterEx(hwnd, hotkeys::record_msg(), MSGFLT_ALLOW, null_mut()); // rust-settings recording pause/resume
         // files dragged from a normal-rights app onto the (elevated) bar: Start button = add to Start, elsewhere = pin
         DragAcceptFiles(hwnd, 1);
         for m in [WM_DROPFILES, 0x49 /* WM_COPYGLOBALDATA */, WM_COPYDATA] {
@@ -4092,12 +5023,12 @@ fn main() {
         }
         // window events for the shell (minimize target, HSHELL_FLASH): also next to explorer, whose taskbar we hide
         RegisterShellHookWindow(hwnd);
+        BAR.store(hwnd as isize, Relaxed);
         hide_taskbar();
         place(hwnd);
         refresh();
         announce(); // apps already running re-add their icons to us
         SetTimer(hwnd, 1, 1000, None); // status poll; windows come from win_event
-        BAR.store(hwnd as isize, Relaxed);
         hist::init(hwnd);
         bar_anim(hwnd); // the bar slides in (it starts hidden above the screen)
         SetTimer(hwnd, 3, 250, None); // fullscreen watch

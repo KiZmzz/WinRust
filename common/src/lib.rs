@@ -13,6 +13,7 @@ use std::{
 pub mod desktop;
 pub mod eco;
 pub mod fg;
+pub mod hotkeys;
 pub mod journal;
 pub mod launch;
 pub mod mem;
@@ -53,6 +54,77 @@ pub fn reveal(path: &str) {
         Some(rx) => Command::new(rx).raw_arg(format!("/select,\"{path}\"")).spawn(),
         None => Command::new("explorer.exe").raw_arg(format!("/select,\"{path}\"")).spawn(),
     };
+}
+
+/// Copies UTF-8 text to the Windows clipboard (CF_UNICODETEXT).
+pub fn copy_text(s: &str) -> bool {
+    use windows_sys::Win32::{
+        Foundation::GlobalFree,
+        System::{
+            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+        },
+    };
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = s.encode_utf16().chain([0]).collect();
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let h = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2);
+        if h.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let ptr = GlobalLock(h) as *mut u16;
+        if ptr.is_null() {
+            GlobalFree(h);
+            CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        GlobalUnlock(h);
+        let ok = !SetClipboardData(CF_UNICODETEXT, h).is_null();
+        if !ok {
+            GlobalFree(h);
+        }
+        CloseClipboard();
+        ok
+    }
+}
+
+/// Reads UTF-8 text from the Windows clipboard (CF_UNICODETEXT), if present.
+pub fn paste_text() -> Option<String> {
+    use windows_sys::Win32::System::{
+        DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard},
+        Memory::{GlobalLock, GlobalUnlock},
+    };
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let h = GetClipboardData(CF_UNICODETEXT);
+        let res = if !h.is_null() {
+            let ptr = GlobalLock(h) as *const u16;
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while len < 65536 && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                GlobalUnlock(h);
+                Some(s)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        CloseClipboard();
+        res
+    }
 }
 
 /// The UI languages. The Windows display language by default (English if untranslated); the choice lives in %ProgramData%\WinRust\lang.txt.

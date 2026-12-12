@@ -1,4 +1,4 @@
-//! Shut down, restart, sleep, sign out. Used by the topbar (sleep) and the desktop's Alt+F4 box (rust-explorer).
+//! Shut down, restart, sleep, hibernate, sign out. Used by the topbar (sleep, hibernate) and the desktop's Alt+F4 box (rust-explorer).
 use std::{
     io,
     os::windows::process::CommandExt,
@@ -8,7 +8,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::CloseHandle,
     Security::{AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES},
-    System::{Power::SetSuspendState, Threading::{GetCurrentProcess, OpenProcessToken}},
+    System::{Power::{IsPwrHibernateAllowed, SetSuspendState}, Threading::{GetCurrentProcess, OpenProcessToken}},
 };
 
 const NO_WINDOW: u32 = 0x0800_0000;
@@ -18,35 +18,39 @@ pub enum Action {
     ShutDown,
     Restart,
     Sleep,
+    Hibernate,
     SignOut,
 }
 
 impl Action {
-    /// What `shutdown.exe` is given; None: not its job (sleep).
+    /// What `shutdown.exe` is given; None: not its job (sleep, hibernate).
     fn shutdown_args(self) -> Option<&'static [&'static str]> {
         match self {
             Action::ShutDown => Some(&["/s", "/t", "0"]),
             Action::Restart => Some(&["/r", "/t", "0"]),
             Action::SignOut => Some(&["/l"]),
-            Action::Sleep => None,
+            Action::Sleep | Action::Hibernate => None,
         }
     }
 
-    /// Does it. Sleep returns only after wake-up: call from a thread that may block.
+    /// Does it. Sleep and hibernate return only after wake-up: call from a thread that may block.
     pub fn run(self) -> io::Result<()> {
         match self.shutdown_args() {
             Some(args) => Command::new("shutdown.exe").args(args).creation_flags(NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(drop),
             None => {
-                sleep_now();
+                if self == Action::Hibernate {
+                    hibernate_now();
+                } else {
+                    sleep_now();
+                }
                 Ok(())
             }
         }
     }
 }
 
-/// Sleep (S3 / modern standby), never hibernate. SetSuspendState needs the shutdown privilege switched on in our token.
-/// Not `rundll32 powrprof.dll,SetSuspendState`: rundll32 passes garbage arguments and the PC hibernates instead.
-pub fn sleep_now() {
+/// Switches on the shutdown privilege in our token: SetSuspendState needs it.
+fn enable_shutdown_privilege() {
     unsafe {
         let mut tok = null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut tok) != 0 {
@@ -59,7 +63,34 @@ pub fn sleep_now() {
             }
             CloseHandle(tok);
         }
+    }
+}
+
+/// Sleep (S3 / modern standby), never hibernate. SetSuspendState needs the shutdown privilege switched on in our token.
+/// Not `rundll32 powrprof.dll,SetSuspendState`: rundll32 passes garbage arguments and the PC hibernates instead.
+pub fn sleep_now() {
+    unsafe {
+        enable_shutdown_privilege();
         SetSuspendState(false, false, false);
+    }
+}
+
+/// Is hibernation switched on in the power plan (`powercfg /hibernate on`)? Without it Windows refuses the call and the
+/// menu item would look dead (#458).
+pub fn hibernate_allowed() -> bool {
+    unsafe { IsPwrHibernateAllowed() }
+}
+
+/// Hibernate to disk (S4). Returns false when hibernation is switched off in the power plan: nothing happened then.
+/// SetSuspendState(TRUE, ...) is the documented way; `shutdown /h` needs the same privilege and fails silently for a
+/// non-elevated process, which is what made the menu item look broken.
+pub fn hibernate_now() -> bool {
+    if !hibernate_allowed() {
+        return false;
+    }
+    unsafe {
+        enable_shutdown_privilege();
+        SetSuspendState(true, false, false)
     }
 }
 
@@ -73,5 +104,6 @@ mod tests {
         assert_eq!(Action::Restart.shutdown_args(), Some(&["/r", "/t", "0"][..]));
         assert_eq!(Action::SignOut.shutdown_args(), Some(&["/l"][..]));
         assert_eq!(Action::Sleep.shutdown_args(), None);
+        assert_eq!(Action::Hibernate.shutdown_args(), None);
     }
 }

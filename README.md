@@ -33,6 +33,48 @@
 > [!WARNING]
 > **Read this first.** WinRust turns off Windows Search, hides the taskbar and can turn off Explorer as the shell. The exe is not code-signed, so SmartScreen will warn you. A restore point is created before install, but try it on a spare machine or a VM first.
 
+## What's new in this fork
+
+This fork adds the features below on top of upstream `Lemxy/WinRust`. Everything is opt-in and reversible; nothing changes an existing setting until you pick it.
+
+### Taskbar
+
+| Feature | What it does |
+|---|---|
+| **Hide modes** | *When to hide* is now a choice, not a single switch: **Never**, **Fullscreen only**, **When the pointer leaves**, or **both**. Stored in `%ProgramData%\WinRust\hide.txt`. |
+| **Opacity affects the background only** | The opacity slider used to dim the whole window, icons included. It now fades only the background layer: icons and text stay fully opaque. Below 100% you can also pick **Liquid Glass** (DWM acrylic blur) instead of plain translucency. |
+| **Light / dark / follow system / sunrise to sunset** | *Light or dark* picks **Follow the theme**, **Light**, **Dark**, **Follow Windows** (reads `AppsUseLightTheme`) or **Sunrise to sunset** (light from 06:30 to 18:30). Applies to the bar, its panels, rust-explorer, rust-settings and the installer. Stored in `mode.txt`. |
+| **Custom font** | A new **Font** section lists every installed family (filter `@` variants out) plus **As the theme**, and a size scale from 70% to 150%. Stored in `font.txt` and `font-size.txt`. |
+| **Unread badges and attention flash** | App buttons show a red unread counter parsed from window titles and tray tooltips (`微信 (3)`, `QQ(12)`, `[2] Telegram`, `3条新消息`, `4 unread`), and flash orange while a window asks for attention. A hidden tray icon that flashes raises a marker on the chevron. |
+| **Input language and IME** | The language button opens a menu of your real input profiles (TSF, with each IME's own icon) instead of cycling blindly. |
+| **Output device picker** | The volume row in quick settings has a chevron that lists active render devices and switches the default one, for console, multimedia and communications roles alike. |
+| **Faster icon size switching** | Icons for every size step are extracted in the background ahead of time, so changing the icon size is a cache hit instead of a stall. |
+| **Snappier Task View** | Closing Task View, Start, Search, Widgets or the lock screen brings the bar back at once; the 1.5 s debounce only applies to real fullscreen apps. |
+| **Screenshots keep the bar** | The bar no longer slides away and back when a capture overlay (ours, or the system snipping tool) covers the screen. |
+| **Secondary monitors match the primary** | Bars on other monitors follow the primary bar's button width and gap, use the same vector chevron, and keep window previews anchored correctly. |
+
+### Start menu and panels
+
+- **Pinned icons** — a grid of pinned apps with icons and names above the app list; right-click for open / run as administrator / file location / unpin.
+- **Hibernate** — the power row has five buttons now (lock, sleep, **hibernate**, restart, shut down). Hibernate is also in the desktop Alt+F4 box and in Win+X, which checks whether hibernation is enabled and says so instead of failing silently.
+- **More quick settings tiles** — energy saver, night light, mobile hotspot, live captions, project / display modes, accessibility, media controls, and a light/dark toggle.
+- **Notification centre** — merges Windows toasts with tray balloons, counts unread per app and lets you open or dismiss each one.
+
+### Shortcuts
+
+A new **Shortcuts** page in rust-settings records and toggles 28 actions, grouped into *System & navigation*, *Screenshots*, *Windows & multitasking* and *Tools & panels*: Start menu, show desktop, File Explorer, Settings, quick panel, notification centre, Run, search, clipboard, power menu, lock screen, taskbar numbers, input language, region screenshot, Shift+Alt+S, PrtSc, Alt+Tab, Task View, snap left / right, maximize, restore, minimize all, tile windows, Task Manager, bar settings, project and the emoji panel. Each one can be re-recorded, switched off on its own, or reset to defaults. Stored in `%ProgramData%\WinRust\hotkeys.txt`, shared by elevated topbar and normal-rights rust-settings.
+
+### Settings
+
+- **Bar settings** is rebuilt around a sidebar with global search (handy with 200+ fonts), a live taskbar preview on the theme and position pages, curated soft presets, your own saved looks, and theme import / export through the clipboard.
+- **rust-settings** gains global search across every page, an **Apps** page (browse, filter, uninstall), a **Shortcuts** page, an **About** page with hardware summary, Windows version, uptime and copy-to-clipboard, and a WinRust appearance page.
+
+### Fixes
+
+- **Taskbar settings could not be clicked** — rows swallowed their own chips, so only the arrow keys worked in *Position and size* and the right-click menu. Chips are now hit-tested first. (This was not a DPI problem.)
+- **Explorer replacement never finished** — rs-shell counted Explorer's own COM hosts and folder windows as newly started programs, so the quiet period it waits for never arrived and Explorer was never closed. Those are filtered out now, with a 300 s fallback and a log line saying what it is still waiting for. The installer also recovers from a `folders-N.reg` backup left by another account instead of failing at the same step every time.
+- **GPU readings on MinGW builds** — the D3DKMT functions are loaded from `gdi32.dll` at run time, so the Task Manager GPU page works when built with the GNU toolchain.
+
 ## Why WinRust
 
 <table>
